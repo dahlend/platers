@@ -20,7 +20,9 @@ fn create_pixel_quad_simple() -> [PixelCoord; 4] {
         PixelCoord::new(100.0, 100.0),
         PixelCoord::new(500.0, 100.0),
         PixelCoord::new(300.0, 300.0),
-        PixelCoord::new(200.0, 400.0),
+        // Not (200, 400): that puts C and D at the same distance along the
+        // widest pair, an exact tie in the canonical C/D order.
+        PixelCoord::new(220.0, 400.0),
     ]
 }
 
@@ -258,7 +260,8 @@ fn test_pixel_to_sky_quad_correspondence() {
         PixelCoord::new(1024.0, 1024.0), // Center
         PixelCoord::new(1424.0, 1024.0), // 400 pixels right
         PixelCoord::new(1224.0, 1224.0), // 200 right, 200 up
-        PixelCoord::new(1124.0, 1324.0), // 100 right, 300 up
+        // 120 right, 300 up (100 right would tie C and D along the widest pair)
+        PixelCoord::new(1144.0, 1324.0),
     ];
 
     // Convert to sky coordinates using realistic WCS transformation
@@ -353,7 +356,7 @@ fn test_hash_distance_metric() {
         PixelCoord::new(101.0, 100.5), // Small perturbation
         PixelCoord::new(500.5, 100.0),
         PixelCoord::new(300.0, 300.5),
-        PixelCoord::new(200.5, 400.0),
+        PixelCoord::new(220.5, 400.0),
     ];
 
     // Create a very different quad

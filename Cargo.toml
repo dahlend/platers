@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "platers-core",
-    "platers-build",
     "platers-server",
     "platers-cli",
     "platers-tests",
@@ -9,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -18,8 +17,7 @@ keywords = ["astronomy", "astrometry", "plate-solving", "wcs", "fits"]
 categories = ["science", "aerospace"]
 
 [workspace.dependencies]
-platers-core = { path = "platers-core", version = "0.1.0" }
-platers-build = { path = "platers-build", version = "0.1.0" }
+platers-core = { path = "platers-core", version = "0.2.0" }
 
 # Shared dependencies across crates
 rayon = "1.10"
@@ -44,7 +42,6 @@ rust.while_true = "deny"
 rust.patterns_in_fns_without_body = "deny"
 rust.path_statements = "deny"
 rust.overflowing_literals = "deny"
-rust.no_mangle_generic_items = "deny"
 rust.non_shorthand_field_patterns = "deny"
 rust.unused_extern_crates = "deny"
 rust.unused_import_braces = "deny"
@@ -67,7 +64,7 @@ clippy.pedantic = { level = "deny", priority = 1 }
 # Pedantic overrides
 clippy.float_cmp = {level = "allow", priority = 2 }
 clippy.inline_always = {level = "allow", priority = 2 }
-clippy.unreadable-literal = {level = "allow", priority = 2}
+clippy.unreadable_literal = {level = "allow", priority = 2}
 clippy.similar_names = {level = "allow", priority = 2}
 clippy.too_many_lines = {level = "allow", priority = 2}
 clippy.cast_precision_loss = {level = "allow", priority = 2}

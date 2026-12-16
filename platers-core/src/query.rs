@@ -7,10 +7,13 @@
 //! - Optimizes for known FOV/pixel scale (10-100x speedup)
 
 use crate::{
-    errors::PlatersResult,
+    build::builder::cell_area_deg2,
+    errors::{Error, PlatersResult},
     geometry::{compute_hash_code_pixels, HashCode, Quad},
-    types::{DetectedStar, PixelCoord},
+    index::LoadedIndex,
+    types::{DetectedField, DetectedStar, PixelCoord},
 };
+use tracing::info;
 
 /// Configuration for query processing.
 #[derive(Debug, Clone)]
@@ -59,11 +62,11 @@ impl Default for QueryConfig {
     }
 }
 
-/// Scale range for FOV optimization.
+/// Pixel-scale hint.
 ///
-/// Providing a scale hint enables 10-100x speedup by:
-/// - Loading only 1-3 relevant sub-indices instead of all
-/// - Filtering hypotheses early based on implied scale
+/// Providing one makes a solve much faster: only the index tiers whose quads
+/// suit the field are searched, and hypotheses with a different scale are
+/// dropped before verification.
 ///
 /// Most users know their pixel scale to +/-1-5%, making this the common case.
 #[derive(Debug, Clone)]
@@ -85,9 +88,7 @@ impl ScaleRange {
     ///
     /// // 0.39 arcsec/pixel +/- 5%
     /// let range = ScaleRange::from_nominal(0.39, 0.05);
-    /// assert!(range.contains(0.39));
-    /// assert!(range.contains(0.37)); // 5% below
-    /// assert!(range.contains(0.41)); // 5% above
+    /// assert!(range.min_arcsec_per_pixel < 0.39 && range.max_arcsec_per_pixel > 0.39);
     /// ```
     #[must_use]
     pub fn from_nominal(nominal_arcsec_per_pixel: f64, tolerance: f64) -> Self {
@@ -129,25 +130,6 @@ impl ScaleRange {
         let avg_scale = f64::midpoint(scale_x, scale_y);
 
         Self::from_nominal(avg_scale, tolerance)
-    }
-
-    /// Check if a pixel scale is within this range.
-    #[must_use]
-    pub fn contains(&self, scale_arcsec_per_pixel: f64) -> bool {
-        let min_with_tolerance = self.min_arcsec_per_pixel * (1.0 - self.tolerance);
-        let max_with_tolerance = self.max_arcsec_per_pixel * (1.0 + self.tolerance);
-        scale_arcsec_per_pixel >= min_with_tolerance && scale_arcsec_per_pixel <= max_with_tolerance
-    }
-
-    /// Check if this range overlaps with another range.
-    #[must_use]
-    pub fn overlaps(&self, other: &(f64, f64)) -> bool {
-        let (other_min, other_max) = other;
-        let self_min = self.min_arcsec_per_pixel * (1.0 - self.tolerance);
-        let self_max = self.max_arcsec_per_pixel * (1.0 + self.tolerance);
-
-        // Ranges overlap if they are not disjoint
-        !(self_max < *other_min || self_min > *other_max)
     }
 }
 
@@ -207,24 +189,6 @@ impl ImageQuad {
             hash_code,
             geometry,
         })
-    }
-
-    /// Get the diameter of this quad in pixels.
-    #[must_use]
-    pub fn diameter_pixels(&self) -> f64 {
-        // Calculate maximum pairwise distance
-        let mut max_dist = 0.0;
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                let dx = self.geometry.stars[i].x - self.geometry.stars[j].x;
-                let dy = self.geometry.stars[i].y - self.geometry.stars[j].y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > max_dist {
-                    max_dist = dist;
-                }
-            }
-        }
-        max_dist
     }
 }
 
@@ -289,22 +253,15 @@ pub fn uniformize_field(
     out
 }
 
-/// Enumerate distance-bounded quads -- the **single rule used by both the index
-/// builder and the field generator**, so a field quad coincides with a catalog
-/// quad over the same four stars.
+/// Reference (eager) form of the local quad rule, which [`LocalQuads`] must
+/// reproduce lazily.
 ///
 /// Callers pass stars **brightest-first**. For each star `a`, this gathers up to
-/// `max_neighbors` other stars within `radius2` of it (squared metric `dist2`, in
-/// the caller's space -- squared pixels for a field, squared chord on the unit
-/// sphere for the catalog) and emits every quad `{a} + (3-subset of those
-/// neighbours)`. Results are deduplicated and sorted (bright-star quads first).
-///
-/// Because the hash code of four stars is canonical, the *only* thing needed for a
-/// field quad and a catalog quad to match is that **both sides build a quad from
-/// the same four stars** -- which this guarantees when both run this enumeration
-/// over the same (uniformized) local star set.
-#[must_use]
-pub fn enumerate_distance_bounded_quads(
+/// `max_neighbors` other stars within `radius2` of it (squared metric `dist2`)
+/// and emits every quad `{a} + (3-subset of those neighbors)`. Results are
+/// deduplicated and sorted (bright-star quads first).
+#[cfg(test)]
+fn enumerate_distance_bounded_quads(
     n: usize,
     dist2: impl Fn(usize, usize) -> f64,
     radius2: f64,
@@ -342,7 +299,7 @@ pub fn enumerate_distance_bounded_quads(
     // that's `q[3]`): all-bright quads first, then progressively deeper stars.
     // Lexicographic order would instead drain the generation budget into every
     // combination containing star 0 before star 1 ever anchors a quad -- with a
-    // large neighbour cap that starves all but the brightest few anchors.
+    // large neighbor cap that starves all but the brightest few anchors.
     combos.sort_unstable_by_key(|q| (q[3], q[2], q[1], q[0]));
     combos
 }
@@ -357,8 +314,8 @@ pub fn enumerate_distance_bounded_quads(
 ///   correspond; it also bounds the count (no `C(n,4)` blow-up) and, crucially,
 ///   solves *wide* fields, where global enumeration never reaches the per-cell
 ///   quads within budget.
-/// - **Global** (fallback, no scale info): every `C(n,4)` combination in
-///   lexicographic order. Fine for narrow fields (~one cell); the broken case for
+/// - **Global** (fallback, no scale info): every `C(n,4)` combination,
+///   brightest stars first. Fine for narrow fields (~one cell); the broken case for
 ///   wide ones.
 #[derive(Debug)]
 pub struct ImageQuadGenerator {
@@ -366,13 +323,117 @@ pub struct ImageQuadGenerator {
     stars: Vec<DetectedStar>,
     /// Number of stars considered (`min(stars.len(), max_stars)`).
     n: usize,
-    /// Global mode: the next lexicographic 4-index combination, or `None` when
+    /// Global mode: the next 4-index combination, or `None` when
     /// exhausted. `None` here in local mode.
     next_combo: Option<[usize; 4]>,
-    /// Local mode: the precomputed, distance-bounded 4-index combinations and a
-    /// cursor into them. Empty/unused in global mode.
-    local_combos: Vec<[usize; 4]>,
+    /// Local mode: each star's near neighbors (see [`LocalQuads`]). `None` in
+    /// global mode.
+    local: Option<LocalQuads>,
+}
+
+/// Lazy enumeration of the local-mode quads: for each star, the quads made of
+/// it and three of its brightest near neighbors, all-bright quads first,
+/// without listing them all first. A solve usually succeeds on one of the first few quads, and a rich
+/// field has hundreds of thousands, so listing them all up front would cost far
+/// more than the solve itself.
+///
+/// The full list is ordered by each quad's faintest member, so it is produced
+/// one faintest member `m` at a time: every quad whose faintest star is `m`,
+/// sorted, then on to `m + 1`.
+#[derive(Debug)]
+struct LocalQuads {
+    /// `nbrs[a]`: up to `max_neighbors` stars within the radius of star `a`,
+    /// brightest first (ascending index).
+    nbrs: Vec<Vec<usize>>,
+    /// `anchored_by[b]`: every star `a` with `b` in `nbrs[a]`.
+    anchored_by: Vec<Vec<usize>>,
+    /// The next faintest member to expand.
+    next_faintest: usize,
+    /// Quads of the current faintest member, sorted, and a cursor into them.
+    batch: Vec<[usize; 4]>,
     cursor: usize,
+}
+
+impl LocalQuads {
+    fn new(stars: &[DetectedStar], radius_px: f64, max_neighbors: usize) -> Self {
+        let n = stars.len();
+        let radius2 = radius_px * radius_px;
+        let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut anchored_by: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for a in 0..n {
+            for b in 0..n {
+                if nbrs[a].len() >= max_neighbors {
+                    break;
+                }
+                if b == a {
+                    continue;
+                }
+                let dx = stars[a].x - stars[b].x;
+                let dy = stars[a].y - stars[b].y;
+                if dx * dx + dy * dy <= radius2 {
+                    nbrs[a].push(b);
+                    anchored_by[b].push(a);
+                }
+            }
+        }
+        Self {
+            nbrs,
+            anchored_by,
+            next_faintest: 0,
+            batch: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    /// The next 4-index combination, or `None` when exhausted.
+    fn next(&mut self) -> Option<[usize; 4]> {
+        while self.cursor >= self.batch.len() {
+            if self.next_faintest >= self.nbrs.len() {
+                return None;
+            }
+            self.fill_batch(self.next_faintest);
+            self.next_faintest += 1;
+        }
+        let q = self.batch[self.cursor];
+        self.cursor += 1;
+        Some(q)
+    }
+
+    /// Every quad whose faintest member is star `m`: a quad is `{a} + (3 of
+    /// nbrs[a])` for some anchor `a`, so either `m` is the anchor and the other
+    /// three come from its brighter neighbors, or a brighter star anchors it
+    /// and `m` is one of that star's neighbors.
+    fn fill_batch(&mut self, m: usize) {
+        self.batch.clear();
+        self.cursor = 0;
+        // Anchor m: 3-subsets of its brighter neighbors (a prefix of the list,
+        // which is in ascending order).
+        let brighter = &self.nbrs[m][..self.nbrs[m].partition_point(|&b| b < m)];
+        for i in 0..brighter.len() {
+            for j in (i + 1)..brighter.len() {
+                for k in (j + 1)..brighter.len() {
+                    self.batch.push([brighter[i], brighter[j], brighter[k], m]);
+                }
+            }
+        }
+        // A brighter anchor a with m among its neighbors: a, m, and two more
+        // of a's neighbors brighter than m.
+        for &a in &self.anchored_by[m] {
+            if a > m {
+                continue;
+            }
+            let others = &self.nbrs[a][..self.nbrs[a].partition_point(|&b| b < m)];
+            for i in 0..others.len() {
+                for j in (i + 1)..others.len() {
+                    let mut q = [a, others[i], others[j], m];
+                    q[..3].sort_unstable();
+                    self.batch.push(q);
+                }
+            }
+        }
+        self.batch.sort_unstable_by_key(|q| (q[2], q[1], q[0]));
+        self.batch.dedup();
+    }
 }
 
 impl ImageQuadGenerator {
@@ -387,8 +448,7 @@ impl ImageQuadGenerator {
             stars,
             n,
             next_combo,
-            local_combos: Vec::new(),
-            cursor: 0,
+            local: None,
         }
     }
 
@@ -404,13 +464,12 @@ impl ImageQuadGenerator {
         max_neighbors: usize,
     ) -> Self {
         Self::sort_and_truncate(&mut stars, max_stars);
-        let combos = Self::distance_bounded_combos(&stars, radius_px, max_neighbors);
+        let local = LocalQuads::new(&stars, radius_px, max_neighbors);
         Self {
             n: stars.len(),
             stars,
             next_combo: None,
-            local_combos: combos,
-            cursor: 0,
+            local: Some(local),
         }
     }
 
@@ -421,57 +480,39 @@ impl ImageQuadGenerator {
         }
     }
 
-    /// All four-star index sets in which every star is within `radius_px` of the
-    /// set's brightest member, via the shared [`enumerate_distance_bounded_quads`].
-    fn distance_bounded_combos(
-        stars: &[DetectedStar],
-        radius_px: f64,
-        max_neighbors: usize,
-    ) -> Vec<[usize; 4]> {
-        enumerate_distance_bounded_quads(
-            stars.len(),
-            |a, b| {
-                let dx = stars[a].x - stars[b].x;
-                let dy = stars[a].y - stars[b].y;
-                dx * dx + dy * dy
-            },
-            radius_px * radius_px,
-            max_neighbors,
-        )
-    }
-
-    /// Advance a strictly-increasing 4-index combination to the next one in
-    /// lexicographic order over `0..n`, or `None` when exhausted.
+    /// Advance a strictly-increasing 4-index combination over `0..n` to the
+    /// next one, or `None` when exhausted.
+    ///
+    /// The order is by faintest member first (colexicographic): every quad among
+    /// the brightest `k` stars comes before any quad that uses star `k`. A
+    /// search that stops early has then covered all quads of the brightest
+    /// stars. Lexicographic order would instead spend the whole budget on quads
+    /// containing the one or two brightest stars, which fails whenever those
+    /// are saturated, blended or missing from the index.
     fn advance(mut c: [usize; 4], n: usize) -> Option<[usize; 4]> {
-        let mut p = 3;
-        loop {
-            let max_for_p = n - 4 + p;
-            if c[p] < max_for_p {
+        for p in 0..4 {
+            let limit = if p == 3 { n } else { c[p + 1] };
+            if c[p] + 1 < limit {
                 c[p] += 1;
-                for q in (p + 1)..4 {
-                    c[q] = c[q - 1] + 1;
+                for (q, slot) in c.iter_mut().enumerate().take(p) {
+                    *slot = q;
                 }
                 return Some(c);
             }
-            if p == 0 {
-                return None;
-            }
-            p -= 1;
         }
+        None
     }
 
     /// Generate the next quad, or `None` when exhausted. Combinations that
     /// form a degenerate quad are skipped.
     pub fn next_quad(&mut self) -> Option<ImageQuad> {
-        // Local mode: walk the precomputed combos.
-        while self.cursor < self.local_combos.len() {
-            let indices = self.local_combos[self.cursor];
-            self.cursor += 1;
+        // Local mode: walk the lazily enumerated combinations.
+        while let Some(indices) = self.local.as_mut().and_then(LocalQuads::next) {
             if let Some(q) = self.try_quad(indices) {
                 return Some(q);
             }
         }
-        // Global mode: walk the lexicographic cursor.
+        // Global mode: walk the combination cursor.
         while let Some(indices) = self.next_combo {
             self.next_combo = Self::advance(indices, self.n);
             if let Some(q) = self.try_quad(indices) {
@@ -498,9 +539,292 @@ impl ImageQuadGenerator {
     }
 }
 
+/// Near-neighbors per anchor for image-side quad generation. The *builder*
+/// pairs each anchor with its 12 brightest stars within a quad diameter, at the
+/// tier's own density; the
+/// image list carries ~2x that density (the uniformization slack) plus
+/// non-catalog contaminants, so covering the same *angular* neighborhood --
+/// and with it the tier's widest quads, whose companions rank ~20th-40th
+/// nearest at image density -- needs a proportionally larger count.
+const IMAGE_MAX_NEIGHBORS: usize = 30;
+
+/// Where one run of image quads comes from.
+#[derive(Debug, Clone, Copy)]
+enum QuadSource {
+    /// Every 4-star combination of the brightest `max_stars` (no scale known).
+    Global { max_stars: usize },
+    /// Local quads over the field uniformized to one tier grid.
+    Grid {
+        /// Side of the tier's uniformization cell, arcsec (0 = do not uniformize).
+        cell_arcsec: f64,
+        /// Pixel scale used to size the grid, arcsec/px.
+        pixel_scale: f64,
+        /// Stars kept per grid cell.
+        keep_per_cell: usize,
+        /// Neighbor radius for local quads, pixels.
+        radius_px: f64,
+    },
+}
+
+/// The image quads of one solve, generated on demand and kept, in a fixed
+/// order: each source in turn, up to `per_source` quads from it, up to `budget`
+/// in total. Searching reads them in chunks; a second pass rereads the ones
+/// already made. The sequence is the same however far it is read, so stopping
+/// early changes nothing about what a search finds.
+#[derive(Debug)]
+pub(crate) struct ImageQuadPool<'a> {
+    field: &'a DetectedField,
+    sources: Vec<QuadSource>,
+    next_source: usize,
+    current: Option<ImageQuadGenerator>,
+    from_current: usize,
+    per_source: usize,
+    budget: usize,
+    quads: Vec<ImageQuad>,
+}
+
+impl<'a> ImageQuadPool<'a> {
+    fn new(
+        field: &'a DetectedField,
+        sources: Vec<QuadSource>,
+        per_source: usize,
+        budget: usize,
+    ) -> Self {
+        Self {
+            field,
+            sources,
+            next_source: 0,
+            current: None,
+            from_current: 0,
+            per_source,
+            budget,
+            quads: Vec::new(),
+        }
+    }
+
+    /// Number of quads generated so far.
+    pub(crate) fn generated(&self) -> usize {
+        self.quads.len()
+    }
+
+    /// Start the generator of one source.
+    fn open(&self, source: QuadSource) -> ImageQuadGenerator {
+        match source {
+            QuadSource::Global { max_stars } => {
+                ImageQuadGenerator::new(self.field.stars.clone(), max_stars)
+            }
+            QuadSource::Grid {
+                cell_arcsec,
+                pixel_scale,
+                keep_per_cell,
+                radius_px,
+            } => {
+                let uniform = if cell_arcsec > 0.0 {
+                    uniformize_field(
+                        &self.field.stars,
+                        self.field.width,
+                        self.field.height,
+                        cell_arcsec,
+                        pixel_scale,
+                        keep_per_cell,
+                    )
+                } else {
+                    self.field.stars.clone()
+                };
+                let n = uniform.len();
+                ImageQuadGenerator::new_local(uniform, n, radius_px, IMAGE_MAX_NEIGHBORS)
+            }
+        }
+    }
+
+    /// Generate until `len` quads exist, the budget is spent, or every source
+    /// is exhausted.
+    fn fill_to(&mut self, len: usize) {
+        let target = len.min(self.budget);
+        while self.quads.len() < target {
+            if self.current.is_none() {
+                let Some(&source) = self.sources.get(self.next_source) else {
+                    return;
+                };
+                self.next_source += 1;
+                self.current = Some(self.open(source));
+                self.from_current = 0;
+            }
+            let next = if self.from_current < self.per_source {
+                self.current
+                    .as_mut()
+                    .and_then(ImageQuadGenerator::next_quad)
+            } else {
+                None
+            };
+            match next {
+                Some(quad) => {
+                    self.quads.push(quad);
+                    self.from_current += 1;
+                }
+                None => self.current = None,
+            }
+        }
+    }
+
+    /// Quads `start..start + size` of the sequence (fewer at its end, none past
+    /// it).
+    pub(crate) fn chunk(&mut self, start: usize, size: usize) -> &[ImageQuad] {
+        self.fill_to(start + size);
+        let end = (start + size).min(self.quads.len());
+        &self.quads[start.min(end)..end]
+    }
+}
+
+impl<'a> ImageQuadPool<'a> {
+    /// The image quads for a solve over `indices_to_search` -- uniformized per
+    /// tier grid and generated on demand.
+    ///
+    /// With a scale hint, the field is uniformized to brightest-per-HEALPix-cell to
+    /// mirror how the index selected stars. A single grid can't serve every case:
+    /// a *coarse* grid keeps only the few bright, widely-spaced stars (right for a
+    /// deep survey frame, whose fainter detections aren't in the catalog), while a
+    /// *fine* grid keeps many stars (right for a dense field that needs the
+    /// redundancy). The selected index spans several scale tiers, each with its own
+    /// grid -- so we uniformize and generate at **every** distinct tier grid and pool
+    /// the quads. The pool then covers all scales, and depends only on *which*
+    /// tiers are present, not on their order. Without a scale hint, falls back
+    /// to one global pass.
+    pub(crate) fn for_indices(
+        field: &'a DetectedField,
+        indices_to_search: &[&LoadedIndex],
+        config: &QueryConfig,
+    ) -> PlatersResult<Self> {
+        // Adaptive quad budget. Generation order is brightness-local, so the rank
+        // of the *true* quad grows with how many stars compete to anchor quads: a
+        // sparse field surfaces it within a few thousand draws, while a rich
+        // deep-survey frame can bury it past 100k. Scale the budget with the
+        // participating star count, with a floor so tiny fields still get enough
+        // draws, and clamp to `max_quads_to_try` (the ceiling) so a dense field
+        // can't blow up runtime.
+        const QUADS_PER_STAR: usize = 1500;
+        const MIN_QUAD_BUDGET: usize = 50_000;
+        let ceiling = config.max_quads_to_try;
+        let budget =
+            (field.stars.len() * QUADS_PER_STAR).clamp(MIN_QUAD_BUDGET.min(ceiling), ceiling);
+
+        let Some(ref scale_range) = config.scale_hint else {
+            // No scale: one global pass, truncated to `max_stars_for_quads`.
+            return Ok(Self::new(
+                field,
+                vec![QuadSource::Global {
+                    max_stars: config.max_stars_for_quads,
+                }],
+                budget,
+                budget,
+            ));
+        };
+
+        let pixel_scale = f64::midpoint(
+            scale_range.min_arcsec_per_pixel,
+            scale_range.max_arcsec_per_pixel,
+        );
+
+        // Distinct tier grids (depth, stars_per_cell) with each grid's own
+        // widest quad diameter, order-independent. The generation radius must be
+        // TIER-LOCAL, mirroring the builder: with one global (widest-tier)
+        // radius, the brightness-capped neighbor list of every anchor fills
+        // with far-but-bright stars and a fine tier's genuinely local quads
+        // become unreachable.
+        let mut grids: Vec<(u8, usize, f64)> = Vec::new();
+        for index in indices_to_search {
+            let key = (index.healpix_depth, index.stars_per_cell);
+            let diam = index.diameter_range.1;
+            match grids.iter_mut().find(|(d, s, _)| (*d, *s) == key) {
+                Some((_, _, max_diam)) => *max_diam = max_diam.max(diam),
+                None => grids.push((key.0, key.1, diam)),
+            }
+        }
+        grids.sort_unstable_by_key(|&(d, s, _)| (d, s));
+        if !grids.iter().any(|&(_, _, diam)| diam > 0.0) {
+            return Err(Error::InsufficientData(
+                "No valid quads could be generated from detected stars".to_string(),
+            ));
+        }
+        let per_grid = (budget / grids.len().max(1)).max(1);
+
+        let mut sources = Vec::new();
+        for &(depth, stars_per_cell, max_diam_deg) in &grids {
+            let radius_px = (max_diam_deg * 3600.0 / pixel_scale) * 1.2;
+            if radius_px <= 0.0 {
+                continue;
+            }
+            let cell_arcsec = cell_area_deg2(depth).sqrt() * 3600.0;
+            // Keep 2x the index's per-cell count: the image's brightness ordering
+            // is in the *detector's* band, the index's in catalog G, and in a
+            // crowded cell (many stars within the band-difference scatter) the
+            // per-cell winners diverge -- the index's choices must survive the
+            // reshuffle or no shared quad exists. High-airmass survey frames at
+            // low galactic latitude are the worst case (extinction reorders by
+            // up to a magnitude).
+            sources.push(QuadSource::Grid {
+                cell_arcsec,
+                pixel_scale,
+                keep_per_cell: stars_per_cell * 2,
+                radius_px,
+            });
+        }
+        info!(
+            "Image quads pooled over {} tier grid(s), budget {} for {} stars",
+            sources.len(),
+            budget,
+            field.stars.len()
+        );
+        Ok(Self::new(field, sources, per_grid, budget))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lazy local generator yields exactly the sequence the eager
+    /// enumeration does -- same quads, same order.
+    #[test]
+    fn lazy_local_quads_match_eager_enumeration() {
+        let mut state = 99_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for (n, radius, cap) in [
+            (5, 2000.0, 30),
+            (40, 300.0, 30),
+            (60, 600.0, 8),
+            (90, 150.0, 30),
+        ] {
+            let mut stars: Vec<DetectedStar> = (0..n)
+                .map(|i| {
+                    DetectedStar::new(1000.0 * next(), 1000.0 * next(), 1e6 / f64::from(i + 1))
+                })
+                .collect();
+            DetectedStar::sort_brightest_first(&mut stars);
+            let eager = enumerate_distance_bounded_quads(
+                stars.len(),
+                |a, b| {
+                    let dx = stars[a].x - stars[b].x;
+                    let dy = stars[a].y - stars[b].y;
+                    dx * dx + dy * dy
+                },
+                radius * radius,
+                cap,
+            );
+            let mut lazy = LocalQuads::new(&stars, radius, cap);
+            let mut got = Vec::new();
+            while let Some(q) = lazy.next() {
+                got.push(q);
+            }
+            assert!(!eager.is_empty(), "case n={n} should produce quads");
+            assert_eq!(got, eager, "n={n} radius={radius} cap={cap}");
+        }
+    }
 
     /// Uniformization keeps the brightest `stars_per_cell` per grid bin and
     /// drops the rest, so a bin crowded with faint stars can't dominate.
@@ -541,11 +865,8 @@ mod tests {
     #[test]
     fn test_scale_range_from_nominal() {
         let range = ScaleRange::from_nominal(0.39, 0.05);
-        assert!(range.contains(0.39));
-        assert!(range.contains(0.37)); // 5% below
-        assert!(range.contains(0.41)); // 5% above
-        assert!(!range.contains(0.30)); // Too far below
-        assert!(!range.contains(0.50)); // Too far above
+        assert!((range.min_arcsec_per_pixel - 0.3705).abs() < 1e-12);
+        assert!((range.max_arcsec_per_pixel - 0.4095).abs() < 1e-12);
     }
 
     #[test]
@@ -554,23 +875,8 @@ mod tests {
         let range = ScaleRange::from_fov(0.224, 0.164, 2048, 1489, 0.05);
 
         // Should be around 0.396 arcsec/pixel
-        assert!(range.contains(0.396));
         assert!(range.min_arcsec_per_pixel < 0.40);
         assert!(range.max_arcsec_per_pixel > 0.39);
-    }
-
-    #[test]
-    fn test_scale_range_overlaps() {
-        let range = ScaleRange::from_nominal(0.39, 0.05);
-
-        // Overlapping ranges
-        assert!(range.overlaps(&(0.35, 0.40)));
-        assert!(range.overlaps(&(0.38, 0.42)));
-        assert!(range.overlaps(&(0.30, 0.50)));
-
-        // Non-overlapping ranges
-        assert!(!range.overlaps(&(0.10, 0.20)));
-        assert!(!range.overlaps(&(0.80, 0.90)));
     }
 
     #[test]
@@ -601,7 +907,7 @@ mod tests {
     }
 
     /// The resumable cursor must enumerate exactly the C(n,4) unique
-    /// 4-combinations, each strictly increasing, in lexicographic order, with
+    /// 4-combinations, each strictly increasing, faintest member first, with
     /// no repeats.
     #[test]
     fn test_quad_generator_enumerates_all_combinations() {
@@ -628,10 +934,12 @@ mod tests {
                 "not increasing: {c:?}"
             );
         }
-        // Strictly lexicographically increasing (ordered, no repeats).
+        // Ordered by faintest member first, then the next faintest, and so on
+        // (no repeats).
+        let key = |c: &[usize; 4]| [c[3], c[2], c[1], c[0]];
         for w in combos.windows(2) {
             assert!(
-                w[0] < w[1],
+                key(&w[0]) < key(&w[1]),
                 "out of order or repeated: {:?} !< {:?}",
                 w[0],
                 w[1]

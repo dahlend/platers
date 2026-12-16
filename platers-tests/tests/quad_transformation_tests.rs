@@ -148,11 +148,7 @@ fn test_quad_with_rotation_transform() {
 
     // Try to find matches anyway - there might be some due to the tolerance
     let search_radius = 0.2; // Large tolerance
-    let matches = first_index
-        .find_matching_quads(&rotated_hash, search_radius)
-        .iter()
-        .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-        .collect::<Vec<_>>();
+    let matches = first_index.matching_quad_ids(&rotated_hash, search_radius);
 
     println!(
         "\nFound {} matches within radius {}",
@@ -220,11 +216,7 @@ fn test_quad_with_scale_transform() {
         );
 
         let search_radius = 0.02;
-        let matches = first_index
-            .find_matching_quads(&scaled_hash, search_radius)
-            .iter()
-            .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-            .collect::<Vec<_>>();
+        let matches = first_index.matching_quad_ids(&scaled_hash, search_radius);
 
         println!(
             "Found {} matches within radius {}",
@@ -306,11 +298,7 @@ fn test_quad_with_combined_transform() {
         );
 
         let search_radius = 0.02;
-        let matches = first_index
-            .find_matching_quads(&transformed_hash, search_radius)
-            .iter()
-            .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-            .collect::<Vec<_>>();
+        let matches = first_index.matching_quad_ids(&transformed_hash, search_radius);
 
         println!(
             "Found {} matches within radius {}",
@@ -395,11 +383,7 @@ fn test_quad_with_transform_plus_noise() {
 
     // With noise, we expect small differences but still within matching tolerance
     let search_radius = 0.05; // Larger tolerance for noisy data
-    let matches = first_index
-        .find_matching_quads(&noisy_hash, search_radius)
-        .iter()
-        .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-        .collect::<Vec<_>>();
+    let matches = first_index.matching_quad_ids(&noisy_hash, search_radius);
 
     println!(
         "\nFound {} matches within radius {}",
@@ -412,7 +396,7 @@ fn test_quad_with_transform_plus_noise() {
         println!("  Best match quad index: {}", matches[0].1);
 
         // Check if we found the original quad
-        if matches[0].1 == test_quad.quad_index {
+        if matches[0].1 == 0 {
             println!("  OK Found original quad!");
         } else {
             println!("  WARNING: Best match is a different quad (may be acceptable)");

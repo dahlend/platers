@@ -3,6 +3,11 @@
 //! This tool solves astrometry (finds WCS solutions) from lists of detected stars.
 //! It does NOT perform star detection - use tools like `SExtractor`, photutils, or
 //! custom detection pipelines to generate star lists first.
+//!
+//! The `build-catalog` and `build-index` subcommands build the index files
+//! that `solve` reads.
+
+mod build;
 
 use clap::{Args, Parser, Subcommand};
 use platers_core::{
@@ -14,7 +19,7 @@ use platers_core::{
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "platers")]
+#[command(name = "platers-cli")]
 #[command(about = "Astronomical plate solving from detected star lists", long_about = None)]
 #[command(version)]
 struct Cli {
@@ -33,9 +38,15 @@ enum Commands {
         #[arg(short = 'I', long)]
         index_dir: PathBuf,
     },
+
+    /// Build a star catalog (Parquet) from a Gaia DR3 or Tycho-2 export
+    BuildCatalog(build::BuildCatalogArgs),
+
+    /// Build the all-sky .qidx index files from a star catalog
+    BuildIndex(build::BuildIndexArgs),
 }
 
-/// Arguments for `platers solve`.
+/// Arguments for `platers-cli solve`.
 #[derive(Args)]
 struct SolveArgs {
     /// Input file with detected stars (JSON format)
@@ -119,6 +130,8 @@ fn main() -> PlatersResult<()> {
     match cli.command {
         Commands::Solve(args) => solve_command(&args),
         Commands::Info { index_dir } => info_command(&index_dir),
+        Commands::BuildCatalog(args) => build::build_catalog(&args),
+        Commands::BuildIndex(args) => build::build_index(&args),
     }
 }
 
@@ -198,7 +211,7 @@ fn solve_command(args: &SolveArgs) -> PlatersResult<()> {
     println!("\nSolving...");
     let start = std::time::Instant::now();
 
-    match solver.solve_with_refinement_against(&field, refinement_config, catalog.as_ref()) {
+    match solver.solve_with_refinement(&field, refinement_config, catalog.as_ref()) {
         Ok(solution) => {
             let elapsed = start.elapsed();
 
@@ -278,14 +291,23 @@ fn info_command(index_dir: &Path) -> PlatersResult<()> {
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default()
         );
+        let (field_lo, field_hi) = index.primary_field_range_deg();
         println!(
-            "  Pixel scale: {:.2} - {:.2} arcsec/pixel",
-            index.scale_range.0, index.scale_range.1
+            "  Searched first for fields {:.1} - {:.1} arcmin on the short side",
+            field_lo * 60.0,
+            field_hi * 60.0
         );
         println!(
             "  Quad diameter: {:.2} - {:.2} arcmin",
             index.diameter_range.0 * 60.0,
             index.diameter_range.1 * 60.0
+        );
+        // A solve tries a tier first when its largest quad spans 30-60% of the
+        // field's short side.
+        println!(
+            "  Searched first for fields: {:.1} - {:.1} arcmin across (short side)",
+            index.diameter_range.1 * 60.0 / platers_core::index::PRIMARY_QUAD_FRACTION_HI,
+            index.diameter_range.1 * 60.0 / platers_core::index::PRIMARY_QUAD_FRACTION_LO
         );
         println!("  Number of quads: {}", index.num_quads());
         println!("  Number of stars: {}", index.num_stars());

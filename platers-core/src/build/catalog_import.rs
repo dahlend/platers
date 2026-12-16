@@ -3,7 +3,7 @@
 //! Real plate solving needs an index built from a real catalog, not synthetic
 //! stars. This module turns a locally-downloaded, delimited catalog export
 //! (Gaia DR3 from the ESA archive, Tycho-2 from `VizieR`, ...) into a `Vec<Star>`
-//! that [`platers_core::save_catalog_parquet`] can write and `build_index` can
+//! that [`crate::save_catalog_parquet`] can write and `build-index` can
 //! consume.
 //!
 //! ## Why delimited-with-header rather than fixed-width
@@ -24,8 +24,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use platers_core::types::{SkyCoord, Star};
-use platers_core::{Error, PlatersResult};
+use crate::types::{SkyCoord, Star};
+use crate::{Error, PlatersResult};
 
 /// One parsed record, addressable by the file's header column names.
 #[derive(Debug)]

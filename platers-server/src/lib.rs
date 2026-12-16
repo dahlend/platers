@@ -200,7 +200,7 @@ impl FailureLog {
 /// resident data with no reload.
 #[derive(Debug)]
 pub struct AppState {
-    /// Memory-mapped merged all-sky quad index.
+    /// Memory-mapped all-sky quad index.
     pub index: IndexSet,
     /// Dense catalog (full Gaia + Tycho) for refinement / SIP fitting.
     pub catalog: Arc<CatalogIndex>,
@@ -218,7 +218,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Load the merged index directory and the catalog parquet into resident state.
+    /// Load the index directory and the catalog parquet into resident state.
     ///
     /// `max_concurrency` caps simultaneous solves; up to `max_queued` more may wait
     /// before requests are shed (503). `solve_timeout` bounds each solve.
@@ -303,7 +303,8 @@ async fn healthz() -> &'static str {
 #[derive(Serialize)]
 struct ScaleInfo {
     file: String,
-    scale_arcsec_per_pixel: (f64, f64),
+    /// Field sizes (short side) this tier is searched first for.
+    primary_field_arcmin: (f64, f64),
     quad_diameter_arcmin: (f64, f64),
     num_quads: usize,
     num_stars: usize,
@@ -330,7 +331,10 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            scale_arcsec_per_pixel: idx.scale_range,
+            primary_field_arcmin: {
+                let (lo, hi) = idx.primary_field_range_deg();
+                (lo * 60.0, hi * 60.0)
+            },
             quad_diameter_arcmin: (idx.diameter_range.0 * 60.0, idx.diameter_range.1 * 60.0),
             num_quads: idx.num_quads(),
             num_stars: idx.num_stars(),
@@ -685,7 +689,7 @@ async fn solve(
             sip_order: Some(order),
             ..RefinementConfig::default()
         });
-        solver.solve_with_refinement_against(
+        solver.solve_with_refinement(
             &task_input.field,
             refinement,
             Some(solve_state.catalog.as_ref()),

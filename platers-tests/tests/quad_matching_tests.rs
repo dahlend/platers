@@ -35,8 +35,8 @@ fn test_exact_quad_match() {
         "Using index: {} quads, {} stars, scale {:.1}-{:.1} arcmin",
         first_index.num_quads(),
         first_index.num_stars(),
-        first_index.config.min_diameter_deg * 60.0,
-        first_index.config.max_diameter_deg * 60.0
+        first_index.diameter_range.0 * 60.0,
+        first_index.diameter_range.1 * 60.0
     );
 
     // Get the first quad from this index
@@ -96,9 +96,12 @@ fn test_exact_quad_match() {
         .sum();
     println!("   Total difference: {hash_diff:.10}");
 
+    // The index stores each code component in steps of 1/65535, so a stored
+    // component is within half a step (7.6e-6) of the computed one: at most
+    // 3.1e-5 summed over the four. The matching tolerance is 0.01.
     assert!(
-        hash_diff < 1e-6,
-        "Hash codes should match exactly for same stars (diff: {hash_diff})"
+        hash_diff < 4e-5,
+        "Hash codes should match to the stored precision for same stars (diff: {hash_diff})"
     );
 
     // Now use the hash tree to search for this quad
@@ -106,11 +109,7 @@ fn test_exact_quad_match() {
     println!("\n4. Searching for quad in hash tree:");
 
     let search_radius = 0.01; // Hash code search tolerance
-    let matches = first_index
-        .find_matching_quads(&computed_hash, search_radius)
-        .iter()
-        .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-        .collect::<Vec<_>>();
+    let matches = first_index.matching_quad_ids(&computed_hash, search_radius);
 
     println!(
         "   Found {} matches within radius {}",
@@ -123,7 +122,7 @@ fn test_exact_quad_match() {
         "Should find at least one match (the original quad itself)"
     );
 
-    // `find_matching_quads` returns matches in tree order, not sorted by distance,
+    // `matching_quad_ids` returns matches in tree order, not sorted by distance,
     // so pick the closest. The self-quad must be among them at ~zero distance.
     let best_match = matches
         .iter()
@@ -134,9 +133,10 @@ fn test_exact_quad_match() {
     println!("   Distance: {:.10}", best_match.0);
 
     // Verify the distance is near zero (exact match). The index stores quad codes
-    // as f32, so the self-match distance is f32-precision (~1e-7), not f64-zero.
+    // in 16 bits, so the self-match distance is bounded by the same rounding as
+    // above, not f64-zero.
     assert!(
-        best_match.0 < 1e-5,
+        best_match.0 < 4e-5,
         "Distance to self should be near zero (got: {})",
         best_match.0
     );
@@ -280,11 +280,7 @@ fn test_noisy_quad_match() {
 
     // Search for the noisy quad in the hash tree
     let search_radius = 0.02; // Larger tolerance for noisy data
-    let matches = first_index
-        .find_matching_quads(&noisy_hash, search_radius)
-        .iter()
-        .map(|m| (m.hash_distance, m.catalog_quad.quad_index))
-        .collect::<Vec<_>>();
+    let matches = first_index.matching_quad_ids(&noisy_hash, search_radius);
 
     println!(
         "\nFound {} matches within radius {}",
@@ -301,7 +297,7 @@ fn test_noisy_quad_match() {
         println!("   Distance: {:.10}", matches[0].0);
 
         // The best match should still be our original quad (or very close)
-        if matches[0].1 == test_quad.quad_index {
+        if matches[0].1 == 0 {
             println!("\nSUCCESS: Found correct quad despite noise!");
         } else {
             println!("\n WARNING: Best match is a different quad");

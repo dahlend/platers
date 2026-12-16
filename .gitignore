@@ -1,8 +1,8 @@
 /target
 .DS_Store
 
-# Default dataset: the all-sky hybrid catalog + index (~4 GB). Not committed --
-# rebuildable via scripts/fetch_gaia_allsky.py + build_allsky_hybrid.py + build_index.
+# Default dataset: the all-sky catalog + index (~10 GB). Not committed --
+# rebuildable, see "Building the dataset" in the readme.
 /data/
 
 __pycache__/

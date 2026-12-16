@@ -12,7 +12,7 @@ use platers_server::{build_router, cors_layer, AppState};
 #[derive(Parser, Debug)]
 #[command(name = "platers-server", about = "Plate-solving web service")]
 struct Args {
-    /// Directory of merged `.qidx` index files.
+    /// Directory of `.qidx` index files.
     #[arg(long, default_value = "index")]
     index_dir: PathBuf,
     /// Catalog parquet used for refinement.

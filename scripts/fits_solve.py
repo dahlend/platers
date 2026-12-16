@@ -9,29 +9,27 @@ so a solve can be scored automatically.
 Pipeline
 --------
 1. Read the image (first 2-D HDU, e.g. LCO `SCI`) and its header WCS.
-2. Detect point sources with `retego` (PSF-matched filter + saturated-star
-   recovery, the default), or with photutils `DAOStarFinder`, or read an embedded
-   SExtractor `CAT` table (`--extractor photutils|cat`).
-3. Keep the brightest N (Tycho-2 is shallow; the solver wants bright stars).
+2. Detect point sources with photutils `DAOStarFinder` (the default), or read
+   an embedded SExtractor `CAT` table (`--extractor cat`).
+3. Keep the brightest N (the index is built from the brightest stars).
 4. Write the platers star list JSON.
 5. With `--solve`, invoke the platers CLI and compare its center / scale /
    rotation to the header WCS.
 
 Examples
 --------
-    # just extract sources -> stars.json
+    # just extract sources -> frame.stars.json
     python scripts/fits_solve.py frame.fits
 
-    # extract and solve against the merged all-sky hybrid index, scored vs header
+    # extract and solve against the all-sky index, scored vs header
     python scripts/fits_solve.py frame.fits --solve \
         --index-dir index
 
-    # batch over the bundled LCO frames
+    # batch over a set of frames
     python scripts/fits_solve.py *-e91.fits --solve \
         --index-dir index
 
-Requires: numpy, astropy, scipy, and retego (or photutils for the fallback
-extractor: `--extractor photutils`).
+Requires: numpy, astropy, and photutils (not needed with `--extractor cat`).
 """
 
 from __future__ import annotations
@@ -66,12 +64,11 @@ def extract_photutils(data, fwhm, threshold_sigma, nstars, edge_margin):
     from photutils.detection import DAOStarFinder
 
     data = np.asarray(data, dtype=float)
-    mean, median, std = sigma_clipped_stats(data, sigma=3.0)
-    # Lower `sharplo` only (default 0.2 -> 0.0): bright Tycho-2-magnitude stars --
+    _, median, std = sigma_clipped_stats(data, sigma=3.0)
+    # Lower `sharplo` only (default 0.2 -> 0.0): the brightest stars --
     # the ones the index needs -- *saturate* in survey frames, giving flat-topped
     # (low-sharpness) profiles the default cut rejects. Keep `sharphi`/roundness at
     # their defaults so cosmic rays/hot pixels (high-sharpness spikes) stay rejected.
-    # (For saturated survey data, the `retego` extractor is far better -- see below.)
     finder = DAOStarFinder(fwhm=fwhm, threshold=threshold_sigma * std, sharplo=0.0)
     sources = finder(data - median)
     if sources is None or len(sources) == 0:
@@ -95,198 +92,6 @@ def extract_photutils(data, fwhm, threshold_sigma, nstars, edge_margin):
 
     order = np.argsort(flux)[::-1][:nstars]  # brightest first
     return np.column_stack([x[order], y[order], flux[order]])
-
-
-def recover_saturated_sources(data, sat_level, edge_margin, min_pixels=4, dilate=3):
-    """Recover blown-out bright stars the PSF-matched finder misses.
-
-    The index's quad anchors are the sky's brightest stars per cell -- and in
-    crowded (galactic-plane) fields those are G~9-11 stars whose cores bloom far
-    past any fitter's tolerance, so the PSF pipeline drops them entirely. Without
-    them no correct quad forms. Recover them
-    geometrically: threshold at the saturation level, DILATE to merge bleed-trail
-    fragments into one region, then take the flux-weighted centroid (~0.5" -- enough
-    to anchor a quad).
-
-    Returns `(centroids, label_map)`: centroids is (N,3) x,y,counts (0-based;
-    counts only rank the recovered stars relative to one another), and label_map
-    is the labeled dilated saturation mask (0 = unsaturated), used to cull
-    trail/halo fragments measured inside a region.
-    """
-    empty = np.empty((0, 3)), None
-    if sat_level is None or not np.isfinite(sat_level):
-        return empty
-    from scipy import ndimage
-
-    h, w = data.shape
-    mask = ndimage.binary_dilation(data >= sat_level * 0.95, iterations=dilate)
-    lbl, n = ndimage.label(mask)
-    if n == 0:
-        return empty
-    coms = ndimage.center_of_mass(data, lbl, range(1, n + 1))
-    counts = ndimage.sum(data, lbl, range(1, n + 1))
-    sizes = ndimage.sum(mask, lbl, range(1, n + 1))
-    rows = [
-        (cx, cy, c)
-        for (cy, cx), c, s in zip(coms, counts, sizes)
-        if s >= min_pixels
-        and edge_margin <= cx < w - edge_margin
-        and edge_margin <= cy < h - edge_margin
-    ]
-    return (np.array(rows) if rows else np.empty((0, 3))), lbl
-
-
-def extract_retego(
-    data,
-    nstars,
-    edge_margin,
-    snr=5.0,
-    fwhm=3.0,
-    sharpness_factor=1.6,
-    bg_order=2,
-    sat_level=None,
-    min_reliability=0.8,
-):
-    """Detect + measure sources with the `retego` pipeline; return (N,3) x,y,flux.
-
-    retego uses a PSF-matched matched filter (better completeness than a Gaussian
-    kernel finder), calibrates the PSF from the detections, and measures each source
-    with saturation accounting -- which matters because bright Tycho-2-magnitude
-    stars saturate in survey frames yet are exactly the index's quad anchors.
-    Mildly saturated sources are kept (the fitter accounts for clipped pixels);
-    heavily bloomed ones are recovered geometrically afterwards (see
-    `recover_saturated_sources`). Coordinates are 0-based, as the solver expects.
-    """
-    import retego
-
-    data = np.ascontiguousarray(data, dtype=np.float32)
-    img = retego.Image(data)
-
-    if sat_level is None or not np.isfinite(sat_level):
-        try:
-            sat_level = float(retego.estimate_saturation_level(img))
-        except Exception:  # noqa: BLE001 - saturation estimate is best-effort
-            sat_level = None
-
-    # Remove the sky with a low-order polynomial background, not a single global
-    # median: real frames have gradients/vignetting that a constant leaves behind,
-    # seeding spurious detections in the bright regions. Fall back to a constant
-    # fit if the polynomial fails.
-    try:
-        bgm = retego.BackgroundPolynomial.fit(img, bg_order, 3.0)
-    except Exception:  # noqa: BLE001 - background fit is best-effort
-        bgm = retego.BackgroundPolynomial.fit(img, 0, 3.0)
-    frame = retego.ReducedFrame.reduce(img, bgm, saturation_level=sat_level)
-
-    sigma = fwhm / 2.3548
-    cands = retego.detect_candidates_psf_matched(frame, retego.GaussianPSF(sigma), snr)
-    if not cands:
-        return np.empty((0, 3))
-
-    # Measure only the brightest candidates, not all of them. A single survey
-    # exposure yields tens of thousands of candidates (mostly faint cosmic rays);
-    # measuring all is slow AND lets faint-but-high-response cosmic rays into the
-    # brightest-N. The strongest detections are star-dominated, so this is both much
-    # faster (~3x) and cleaner (it's what lets the most CR-heavy frames solve).
-    cands = sorted(cands, key=lambda c: c.brightness, reverse=True)[
-        : max(4 * nstars, 800)
-    ]
-    try:
-        psf = retego.fit_gaussian_psf(frame, cands)
-    except Exception:  # noqa: BLE001 - PSF calibration is best-effort
-        psf = retego.GaussianPSF(sigma)
-    measurements = retego.measure_candidates(frame, cands, psf)
-    sms = [m for m in measurements.per_candidate if m is not None]
-    if not sms:
-        return np.empty((0, 3))
-
-    # Cuts on the measured sources:
-    #  - saturated sources are NOT cut: retego masks clipped pixels and fits the
-    #    wings, so both flux and centroid of a measured saturated star are sound
-    #    (and the index anchors on exactly these stars).
-    #  - `on_trail`: fragments sitting on a *neighbor's* bleed trail are junk.
-    #  - `sharpness`: cosmic rays and hot pixels are sharp spikes. In single survey
-    #    exposures (PTF/ZTF) they can be the *brightest* detections, crowding real
-    #    catalog stars out of the per-cell quad anchors. The cut is ADAPTIVE --
-    #    `factor x median sharpness` of the bright detections -- because the stellar
-    #    sharpness scale depends on the PSF/seeing.
-    h, w = data.shape
-    base = [
-        s
-        for s in sms
-        if np.isfinite(s.x)
-        and np.isfinite(s.y)
-        and np.isfinite(s.flux)
-        and s.flux > 0
-        and not s.on_trail
-        and np.isfinite(s.sharpness)
-        and edge_margin <= s.x < w - edge_margin
-        and edge_margin <= s.y < h - edge_margin
-    ]
-    if not base:
-        return np.empty((0, 3))
-
-    # Reference the sharpness cut to the BRIGHT detections, not all: the full list
-    # is dominated by faint cosmic rays, whose sharpness median can exceed a star's.
-    ref_n = min(len(base), max(nstars, 50))
-    bright = sorted(base, key=lambda s: s.flux, reverse=True)[:ref_n]
-    sharp_cut = float(np.median([s.sharpness for s in bright])) * sharpness_factor
-    # 4th column: retego's per-source reliability (population purity at the
-    # source's significance) -- low values flag trails, ghosts, and other
-    # poorly behaved detections.
-    rows = [
-        (s.x, s.y, s.flux, s.reliability if s.reliability is not None else 1.0)
-        for s in base
-        if s.sharpness <= sharp_cut
-    ]
-    arr = np.array(rows) if rows else np.empty((0, 4))
-
-    sat, lbl = recover_saturated_sources(data, sat_level, edge_margin)
-    if len(arr):
-        # Two junk signals, one exemption:
-        #  - inside a (dilated) saturated region away from its centroid = a
-        #    bleed-trail / halo FRAGMENT (a bright star's trail can fragment
-        #    into dozens of top-ranked fakes);
-        #  - reliability < 0.8 = retego's own trails/ghosts/junk flag.
-        # A source coinciding with a region centroid is the saturated star
-        # itself and is always kept: real bloomed anchors can share a
-        # junk-poisoned significance bucket on trail-heavy frames, since
-        # reliability is a per-bucket population statistic.
-        low_rel = arr[:, 3] < min_reliability
-        if len(sat):
-            ix = np.clip(arr[:, 0].round().astype(int), 0, lbl.shape[1] - 1)
-            iy = np.clip(arr[:, 1].round().astype(int), 0, lbl.shape[0] - 1)
-            in_region = lbl[iy, ix] > 0
-            dmin = np.min(
-                np.hypot(
-                    arr[:, 0][:, None] - sat[None, :, 0],
-                    arr[:, 1][:, None] - sat[None, :, 1],
-                ),
-                axis=1,
-            )
-            arr = arr[~((in_region | low_rel) & (dmin > 3.0))]
-        else:
-            arr = arr[~low_rel]
-    if len(sat):
-        # Add regions with no measured counterpart (the monsters the PSF path
-        # never produced), ranked ABOVE every PSF detection: their counts are
-        # meaningless but they must survive the brightest-N cut.
-        if len(arr):
-            fresh = [
-                r
-                for r in sat
-                if not (np.hypot(arr[:, 0] - r[0], arr[:, 1] - r[1]) < 6.0).any()
-            ]
-            sat = np.array(fresh) if fresh else np.empty((0, 3))
-        if len(sat):
-            top = float(arr[:, 2].max()) if len(arr) else 1.0
-            rank = np.argsort(np.argsort(sat[:, 2]))  # brightest region ranks highest
-            sat = np.column_stack([sat[:, 0], sat[:, 1], top * 2.0 + rank, np.ones(len(sat))])
-            arr = np.vstack([sat, arr]) if len(arr) else sat
-
-    if len(arr) == 0:
-        return arr
-    return arr[np.argsort(arr[:, 2])[::-1][:nstars], :3]
 
 
 def extract_cat_extension(hdul, nstars, edge_margin, shape):
@@ -478,34 +283,11 @@ def process(path: Path, args) -> bool:
                 hdul, args.nstars, args.edge_margin, data.shape
             )
             method = "embedded CAT table"
-        elif args.extractor == "photutils":
+        else:
             sources = extract_photutils(
                 data, args.fwhm, args.threshold, args.nstars, args.edge_margin
             )
             method = "photutils DAOStarFinder"
-        else:
-            sat_level = None
-            if not args.no_saturated_recovery:
-                sat_level = args.saturation
-                if sat_level is None:
-                    for kw in ("SATURVAL", "SATURATE", "SATURAT", "MAXLIN"):
-                        if kw in header:
-                            sat_level = float(header[kw])
-                            break
-            sources = extract_retego(
-                data,
-                args.nstars,
-                args.edge_margin,
-                snr=args.threshold,
-                fwhm=args.fwhm,
-                sharpness_factor=args.sharpness_factor,
-                bg_order=args.bg_order,
-                sat_level=sat_level,
-                min_reliability=args.min_reliability,
-            )
-            method = "retego PSF-matched"
-            if sat_level is not None:
-                method += f" (saturation-aware, sat={sat_level:.0f})"
 
     print(f"  {width}x{height} px; extracted {len(sources)} sources ({method})")
     if truth is not None:
@@ -525,7 +307,7 @@ def process(path: Path, args) -> bool:
     if not args.solve:
         scale = truth["scale"] if truth else "<unknown>"
         print(
-            f"  to solve: platers solve --input {out_json.name} "
+            f"  to solve: platers-cli solve --input {out_json.name} "
             f"--index-dir {args.index_dir} --width {width} --height {height} "
             f"--scale {scale}"
         )
@@ -564,56 +346,22 @@ def main():
         "--threshold", type=float, default=5.0, help="detection threshold in sigma"
     )
     p.add_argument(
-        "--bg-order",
-        type=int,
-        default=2,
-        help="retego polynomial background order (0=constant; default 2)",
-    )
-    p.add_argument(
-        "--sharpness-factor",
-        type=float,
-        default=1.6,
-        help="retego: drop sources sharper than factor*median sharpness "
-        "(adaptive cosmic-ray/hot-pixel cut; default 1.6)",
-    )
-    p.add_argument(
-        "--min-reliability",
-        type=float,
-        default=0.8,
-        help="retego: drop sources with reliability below this (trails, ghosts, "
-        "junk); sources at a saturated-region centroid are always kept",
-    )
-    p.add_argument(
         "--edge-margin",
         type=float,
         default=16.0,
         help="drop sources within N px of an edge",
     )
     p.add_argument(
-        "--saturation",
-        type=float,
-        default=None,
-        help="saturation ADU level for recovering blown-out bright stars "
-        "(default: read SATURVAL/SATURATE from the header)",
-    )
-    p.add_argument(
-        "--no-saturated-recovery",
-        action="store_true",
-        help="disable geometric recovery of saturated bright stars (the "
-        "catalog's quad anchors); recovery is on by default when a "
-        "saturation level is available",
-    )
-    p.add_argument(
         "--extractor",
-        choices=["retego", "photutils", "cat"],
-        default="retego",
-        help="source extractor (default: retego -- PSF-matched, saturation-aware)",
+        choices=["photutils", "cat"],
+        default="photutils",
+        help="source extractor (default: photutils DAOStarFinder)",
     )
     p.add_argument(
         "--blind",
         action="store_true",
         help="don't pass a position hint (default: hint with the header's "
-        "commanded RA/Dec -- note the CLI's solve() floods on an all-sky index)",
+        "commanded RA/Dec)",
     )
     p.add_argument(
         "--no-scale-hint",

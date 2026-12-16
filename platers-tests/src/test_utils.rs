@@ -1,15 +1,15 @@
 //! Common test utilities and harness for integration tests.
 
-use platers_build::{IndexConfig, TiledBuilder};
+use platers_core::build::{AllSkyBuilder, IndexConfig};
 use platers_core::{
     load_catalog_parquet, DetectedStar, IndexSet, PixelCoord, PlateSolver, PlatersResult,
     QueryConfig, SkyCoord, Star, VerificationConfig, WcsHypothesis,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The fixture catalog and its built tiled `.qidx` index directory, built **once
-/// per test process** and cached. The index is built from the committed fixture
+/// The fixture catalog and its built `.qidx` index directory, built **once per
+/// test process** and cached. The index is built from the committed fixture
 /// catalog (no pre-built index files needed) into a per-process temp dir.
 fn fixture_index() -> &'static (Vec<Star>, PathBuf) {
     static CACHE: OnceLock<(Vec<Star>, PathBuf)> = OnceLock::new();
@@ -21,28 +21,11 @@ fn fixture_index() -> &'static (Vec<Star>, PathBuf) {
 
         let dir = std::env::temp_dir().join(format!("platers_fixture_idx_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = TiledBuilder::new(catalog.clone(), IndexConfig::default())
+        let _ = AllSkyBuilder::new(catalog.clone(), IndexConfig::default())
             .build_all_scales(&dir, 3.0, 0.4)
-            .expect("build fixture tiled index");
+            .expect("build fixture index");
         (catalog, dir)
     })
-}
-
-/// Build a *merged* all-sky `IndexSet` from the same fixture tiles the tiled
-/// [`TestHarness`] uses, so a test can compare tiled-directory vs merged-set
-/// layouts on identical data (image-quad generation must not depend on layout).
-///
-/// # Panics
-/// Panics if the fixture tiles cannot be merged or loaded.
-#[must_use]
-pub fn merged_fixture_index_set() -> IndexSet {
-    let (_catalog, tiled_dir) = fixture_index();
-    let merged_dir =
-        std::env::temp_dir().join(format!("platers_fixture_merged_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&merged_dir);
-    let _paths =
-        platers_build::merge_scale_indices(tiled_dir, &merged_dir).expect("merge fixture tiles");
-    IndexSet::load_from_directory(&merged_dir).expect("load merged fixture index")
 }
 
 /// Test harness that manages indices and provides helper methods.
@@ -55,7 +38,7 @@ pub struct TestHarness {
 }
 
 impl TestHarness {
-    /// Create a new test harness. The fixture catalog and its tiled `.qidx` index
+    /// Create a new test harness. The fixture catalog and its `.qidx` index
     /// are built once per test process (see `fixture_index`) and an in-memory
     /// index set is loaded from the cached index directory.
     ///
@@ -68,15 +51,6 @@ impl TestHarness {
             index_set,
             catalog: catalog.clone(),
         })
-    }
-
-    /// Create a solver with default configuration.
-    #[must_use]
-    pub fn create_solver(&self) -> PlateSolver {
-        let query_config = QueryConfig::default();
-        let verification_config = VerificationConfig::default();
-
-        PlateSolver::with_verification(self.index_set.clone(), query_config, verification_config)
     }
 
     /// Create a solver with custom configuration.
@@ -613,6 +587,36 @@ pub fn validate_solution(
     }
 }
 
+/// The full on-disk dataset for the `#[ignore]`d benchmarks, as
+/// `(catalog path, index directory)`: `PLATERS_CATALOG` and `PLATERS_INDEX_DIR`
+/// when set, else `data/catalog.parquet` and `data/index` under the workspace
+/// root. `None` (after printing why) when either is missing or the index does
+/// not load, so a benchmark can skip instead of failing.
+#[must_use]
+pub fn dataset() -> Option<(PathBuf, PathBuf)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let from_env = |var: &str, default: &str| {
+        std::env::var_os(var).map_or_else(|| root.join(default), PathBuf::from)
+    };
+    let catalog = from_env("PLATERS_CATALOG", "data/catalog.parquet");
+    let index_dir = from_env("PLATERS_INDEX_DIR", "data/index");
+    if !catalog.exists() {
+        eprintln!("SKIP: catalog {} not present", catalog.display());
+        return None;
+    }
+    match IndexSet::load_from_directory(&index_dir) {
+        Ok(set) if !set.is_empty() => Some((catalog, index_dir)),
+        Ok(_) => {
+            eprintln!("SKIP: no index files in {}", index_dir.display());
+            None
+        }
+        Err(e) => {
+            eprintln!("SKIP: index {} did not load: {e}", index_dir.display());
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,7 +627,7 @@ mod tests {
         assert!(harness.is_ok());
         let harness = harness.unwrap();
         assert!(!harness.index_set.is_empty());
-        assert!(!harness.catalog.is_empty());
+        assert_ne!(harness.catalog, []);
     }
 
     #[test]

@@ -90,7 +90,7 @@ fn test_refinement_accuracy_improvement() {
 
     // Coarse -> refine (default path).
     let refined = solver
-        .solve_with_refinement(&field, None)
+        .solve_with_refinement(&field, None, None)
         .expect("Refined solve failed");
     let refined_v = validate_solution(&refined.wcs, &ground_truth);
 
@@ -183,14 +183,14 @@ fn test_refinement_against_dense_catalog() {
 
     // Default path: refine against the index's own embedded (uniformized) stars.
     let index_only = solver
-        .solve_with_refinement(&field, None)
+        .solve_with_refinement(&field, None, None)
         .expect("index-only solve failed");
 
     // Dense path: refine against the full fixture catalog (superset of the index's
     // uniformized stars) -- what the server passes in.
     let dense = CatalogIndex::new(harness.catalog().to_vec());
     let with_catalog = solver
-        .solve_with_refinement_against(&field, None, Some(&dense))
+        .solve_with_refinement(&field, None, Some(&dense))
         .expect("dense-catalog solve failed");
 
     let r_idx = index_only
@@ -276,6 +276,7 @@ fn test_refinement_with_custom_config() {
         .solve_with_refinement(
             &DetectedField::new(detected_stars, config.image_width, config.image_height),
             Some(custom),
+            None,
         )
         .expect("Solve failed");
 
@@ -427,59 +428,6 @@ fn test_solves_with_band_offset_and_photometric_scatter() {
     );
 }
 
-/// Layout independence: the same field must solve -- to the same pose -- against
-/// a *tiled* index directory and a *merged* all-sky set built from the same
-/// tiles. Image-quad generation pools quads over every tier grid, so the result
-/// must depend only on *which* tiers are present, never on how they are laid
-/// out on disk or the order they load in.
-#[test]
-fn test_tiled_and_merged_indices_solve_consistently() {
-    use platers_core::PlateSolver;
-    use platers_tests::test_utils::merged_fixture_index_set;
-
-    let harness = TestHarness::new().expect("Failed to create test harness"); // tiled dir
-    let merged = merged_fixture_index_set();
-
-    let config = TestCaseConfig::new()
-        .center(180.0, 45.0)
-        .fov(FOV_W_ARCMIN, FOV_H_ARCMIN)
-        .image_size(2048, 1489)
-        .rotation(25.0)
-        .stars(80)
-        .noise(0.3)
-        .seed(5);
-    let (stars, gt) =
-        generate_test_case(&config, harness.catalog()).expect("Failed to generate test case");
-    let qc = || query_config(config.pixel_scale_arcsec(), config.center);
-    let field = DetectedField::new(stars, config.image_width, config.image_height);
-
-    let tiled =
-        PlateSolver::with_verification(harness.index_set.clone(), qc(), verification_config())
-            .solve(&field)
-            .expect("tiled-layout solve failed");
-    let merged = PlateSolver::with_verification(merged, qc(), verification_config())
-        .solve(&field)
-        .expect("merged-layout solve failed");
-
-    let vt = validate_solution(&tiled.wcs, &gt);
-    let vm = validate_solution(&merged.wcs, &gt);
-    assert!(
-        vt.position_error_arcsec < 5.0,
-        "tiled inaccurate: {:.2}\"",
-        vt.position_error_arcsec
-    );
-    assert!(
-        vm.position_error_arcsec < 5.0,
-        "merged inaccurate: {:.2}\"",
-        vm.position_error_arcsec
-    );
-    let center_diff = tiled.wcs.center.angular_distance(&merged.wcs.center) * 3600.0;
-    assert!(
-        center_diff < 2.0,
-        "tiled vs merged disagree by {center_diff:.2}\" -- layout-dependent solve"
-    );
-}
-
 /// Parity: a mirror-flipped field must still solve. Real detectors come in both
 /// parities (e.g. North-down ZTF vs North-up LCO), and the geometric hash encodes
 /// handedness, so the solver tries both parities. Mirroring a field across the x
@@ -576,7 +524,7 @@ fn test_sip_refinement_fits_radial_distortion() {
     let dense = CatalogIndex::new(harness.catalog().to_vec());
 
     let linear = solver
-        .solve_with_refinement_against(&field, None, Some(&dense))
+        .solve_with_refinement(&field, None, Some(&dense))
         .expect("distorted field should solve with the default (linear) config");
     assert!(
         linear.wcs.sip.is_none(),
@@ -588,7 +536,7 @@ fn test_sip_refinement_fits_radial_distortion() {
         ..RefinementConfig::default()
     };
     let with_sip = solver
-        .solve_with_refinement_against(&field, Some(sip_config), Some(&dense))
+        .solve_with_refinement(&field, Some(sip_config), Some(&dense))
         .expect("distorted field should solve with SIP enabled");
 
     let r_lin = linear.refinement.as_ref().expect("linear refinement ran");
@@ -663,7 +611,7 @@ fn test_observation_epoch_propagates_proper_motion() {
         qc.observation_epoch = with_epoch.then_some(epoch);
         let solver = harness.create_solver_with_config(qc, verification_config());
         solver
-            .solve_with_refinement_against(&field, None, Some(&dense))
+            .solve_with_refinement(&field, None, Some(&dense))
             .expect("field should solve")
     };
 

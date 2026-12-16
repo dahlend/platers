@@ -12,10 +12,10 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The Julian year all catalog positions are referenced to (the Gaia DR3
-/// epoch; the build pipeline propagates Tycho-2 positions here too). Star
-/// proper motions displace positions relative to this epoch -- see
-/// [`Star::position_at_epoch`].
+/// The Julian year catalog positions with a proper motion are referenced to
+/// (the Gaia DR3 epoch). Proper motions displace positions relative to this
+/// epoch -- see [`Star::position_at_epoch`]. Stars without one (the Tycho-2
+/// bright end) keep the position their source gave.
 pub const CATALOG_EPOCH: f64 = 2016.0;
 
 /// Create the catalog schema.

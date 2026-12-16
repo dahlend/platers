@@ -24,11 +24,13 @@ fitsy = "0.1.3"
 
 # Spatial indexing and astronomy libraries
 kiddo = "4.2"
-cdshealpix = "0.7"
 
 # mmap'd, pre-sorted quad index (flatindex)
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
+
+# Catalog import (build::catalog_import)
+csv = "1.3"
 
 [dev-dependencies]
 approx = "0.5"

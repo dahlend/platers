@@ -1,11 +1,11 @@
 //! All-sky stress test: sweep the whole celestial sphere, synthesize a star field
-//! from the *real* Tycho-2 catalog at each position, and solve it. Catches
+//! from the *real* catalog at each position, and solve it. Catches
 //! position-dependent failures that the single-position parametric sweep cannot:
 //! the RA = 0/360 wrap, high-declination projection, density variation
-//! (galactic plane vs. poles), and tile selection across the sphere.
+//! (galactic plane vs. poles).
 //!
-//! Ignored by default -- needs the on-disk hybrid catalog + index under
-//! `data/` and takes a minute or two.
+//! Ignored by default -- needs the catalog and index on disk (see
+//! `platers_tests::test_utils::dataset`) and takes a few minutes.
 //!
 //! Run: `cargo test --release -p platers-tests --test allsky_stress -- --ignored --nocapture`
 
@@ -16,21 +16,17 @@ use platers_core::{
     CatalogIndex, DetectedField, PlateSolver, QueryConfig, ScaleRange, SkyCoord,
     VerificationConfig, Verifier,
 };
-use platers_tests::test_utils::{generate_test_case, validate_solution, TestCaseConfig};
+use platers_tests::test_utils::{dataset, generate_test_case, validate_solution, TestCaseConfig};
 
 /// Trace the actual solver on a handful of fields: print the per-field internal
 /// counts (image quads generated, quad matches found, hypotheses tested, best
 /// log-odds) so we can see *where* a field that should solve actually breaks.
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; diagnostic"]
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
 fn diag_solver_trace() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_test_writer()
@@ -69,7 +65,7 @@ fn diag_solver_trace() {
                 radius: 1.0,
             }),
         };
-        let r = PlateSolver::from_tile_directory(tiled_dir.clone(), qc, lenient_verification())
+        let r = PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification())
             .solve_coarse(&DetectedField::new(det, img_w, img_h));
         let outcome = match r {
             Ok(res) => format!(
@@ -92,21 +88,25 @@ fn diag_solver_trace() {
 /// the match tolerance, the index and the field hash the *same four stars*
 /// differently -- a hash-consistency bug, independent of star selection.
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; diagnostic"]
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
 fn diag_hash_consistency() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let catalog = load_catalog_parquet(&catalog_path).expect("load");
     let cat_index = CatalogIndex::new(catalog);
 
     let scale = 2.0;
     let (img_w, img_h) = (2048_usize, 1489_usize);
-    for &(ra, dec) in &[(200.0, 30.0), (45.0, -20.0), (300.0, 55.0)] {
+    let sr = ScaleRange::from_nominal(scale, 0.1);
+    let set = load_index(&index_dir);
+    for &(ra, dec) in &[
+        (200.0, 30.0),
+        (45.0, -20.0),
+        (300.0, 55.0),
+        (0.1, 5.0),
+        (120.0, 85.0),
+    ] {
         let center = SkyCoord::new_normalized(ra, dec);
         let local = cat_index.stars_near(center, 1.0);
         let config = TestCaseConfig::new()
@@ -118,20 +118,23 @@ fn diag_hash_consistency() {
             .seed(1);
         let (_stars, gt) = generate_test_case(&config, &local).expect("gen");
 
-        let sr = ScaleRange::from_nominal(scale, 0.1);
-        let set = IndexSet::load_tiles_for(
-            &tiled_dir,
-            img_w,
-            Some((sr.min_arcsec_per_pixel, sr.max_arcsec_per_pixel)),
-            Some((center, 1.0)),
-        )
-        .expect("tiles");
+        let tiers = set.select_for(img_w.min(img_h), Some(&sr));
+        // No quad on the image has a star farther than this from its center.
+        let reach_deg = (img_w + img_h) as f64 * scale / 3600.0;
 
         let mut on_image = 0_usize;
         let mut dists: Vec<f64> = Vec::new();
-        for idx in set.all_indices() {
+        for idx in tiers {
             for qi in 0..idx.num_quads() {
                 let q = idx.quad(qi);
+                if idx
+                    .star(q.star_indices[0])
+                    .position
+                    .angular_distance(&center)
+                    > reach_deg
+                {
+                    continue;
+                }
                 let mut px = [(0.0, 0.0); 4];
                 let mut all_on = true;
                 for (k, &si) in q.star_indices.iter().enumerate() {
@@ -186,17 +189,13 @@ fn diag_hash_consistency() {
 /// chains whole passes and prints matched-star count, RMS, and center error per pass
 /// so we can see whether a second/third pass pulls in more stars or has converged.
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; diagnostic"]
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
 fn diag_refine_passes() {
     use platers_core::{IterativeRefiner, RefinementConfig};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let cat_index = CatalogIndex::new(load_catalog_parquet(&catalog_path).expect("load"));
     let scale = 2.0;
     let (img_w, img_h) = (2048_usize, 1489_usize);
@@ -232,7 +231,7 @@ fn diag_refine_passes() {
             }),
         };
         let Ok(coarse) =
-            PlateSolver::from_tile_directory(tiled_dir.clone(), qc, lenient_verification())
+            PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification())
                 .solve_coarse(&DetectedField::new(stars.clone(), img_w, img_h))
         else {
             println!("  ({ra:.0},{dec:.0}) coarse failed");
@@ -275,6 +274,11 @@ fn diag_refine_passes() {
 /// solver's, so those positions are excluded from the solve-rate.
 const MIN_STARS: usize = 8;
 
+/// Open every index file in `dir` (memory-mapped, so this is cheap to repeat).
+fn load_index(dir: &Path) -> IndexSet {
+    IndexSet::load_from_directory(dir).expect("load index")
+}
+
 fn lenient_verification() -> VerificationConfig {
     VerificationConfig {
         sigma_arcsec: 2.0,
@@ -311,7 +315,7 @@ fn sky_grid(dec_step: f64, ra_step_equator: f64) -> Vec<(f64, f64)> {
 }
 
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; long-running"]
+#[ignore = "needs the on-disk catalog and index; long-running"]
 fn allsky_stress_sweep() {
     run_allsky_sweep(0.0, 0.0, "clean photometry");
 }
@@ -323,19 +327,15 @@ fn allsky_stress_sweep() {
 /// near a `HEALPix` cell boundary (the realistic stress). Confirms the all-sky solve
 /// rate holds under realistic photometry, not just truth-perfect fluxes.
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; long-running"]
+#[ignore = "needs the on-disk catalog and index; long-running"]
 fn allsky_photometric_sweep() {
     run_allsky_sweep(1.0, 0.25, "band +1.0 mag, 0.25 mag scatter");
 }
 
 fn run_allsky_sweep(mag_offset: f64, mag_noise: f64, label: &str) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP: hybrid catalog or index not present under data/");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
 
     println!("Loading catalog...");
     let catalog = load_catalog_parquet(&catalog_path).expect("load catalog");
@@ -397,7 +397,7 @@ fn run_allsky_sweep(mag_offset: f64, mag_noise: f64, label: &str) {
             }),
         };
         let solver =
-            PlateSolver::from_tile_directory(tiled_dir.clone(), qc, lenient_verification());
+            PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification());
         // Diagnostic: does the GROUND-TRUTH pose verify against the (full) catalog?
         // High here on a *failed* field => the true quad was never matched (matching
         // problem); low => the pose can't be verified at all (verification problem).
@@ -535,18 +535,14 @@ fn run_allsky_sweep(mag_offset: f64, mag_noise: f64, label: &str) {
 /// plenty of all-real-star quads remain), so `matched` should stay at full count
 /// and `solved` should barely move.
 #[test]
-#[ignore = "needs on-disk hybrid catalog + index; diagnostic"]
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
 fn diag_spurious_sources() {
     use platers_core::DetectedStar;
     use rand::{Rng, SeedableRng};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let cat_index = CatalogIndex::new(load_catalog_parquet(&catalog_path).expect("load"));
     let scale = 2.0;
     let (img_w, img_h) = (2048_usize, 1489_usize);
@@ -613,7 +609,7 @@ fn diag_spurious_sources() {
                 }),
             };
             let solver =
-                PlateSolver::from_tile_directory(tiled_dir.clone(), qc, lenient_verification());
+                PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification());
 
             fields += 1;
             match solver.solve_coarse(&DetectedField::new(det, img_w, img_h)) {

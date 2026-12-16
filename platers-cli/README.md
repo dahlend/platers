@@ -18,6 +18,11 @@ platers-cli solve \
 `platers-cli info --index-dir index` summarizes an index. Scale and
 position hints are optional but make solving much faster.
 
+The same binary builds the index:
+
+- `build-catalog` -- ingest a Gaia DR3 / Tycho-2 export into a parquet star catalog
+- `build-index` -- build the all-sky `.qidx` index files from a catalog
+
 Part of the [Platers](https://github.com/ddahlen/platers) workspace; see the
 workspace readme for extracting stars from raw FITS frames. Licensed under
 MIT OR Apache-2.0.

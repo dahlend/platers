@@ -231,21 +231,6 @@ impl WcsHypothesis {
         Ok(header)
     }
 
-    /// Create a `fitsy` WCS object from the hypothesis parameters.
-    ///
-    /// Used for pixel <-> sky projections via the full FITS WCS pipeline.
-    fn create_wcs(&self) -> PlatersResult<Wcs> {
-        let header = self
-            .build_header()
-            .map_err(|e| Error::InvalidWcs(format!("Failed to build WCS header: {e}")))?;
-
-        Wcs::from_header(&header, ' ')
-            .map_err(|e| Error::InvalidWcs(format!("Failed to parse WCS: {e}")))?
-            .ok_or_else(|| {
-                Error::InvalidWcs("Constructed header contained no celestial WCS".to_string())
-            })
-    }
-
     /// Compute a WCS hypothesis from a quad correspondence.
     ///
     /// Given 4 stars in pixel space and their corresponding catalog positions,
@@ -265,10 +250,10 @@ impl WcsHypothesis {
     ) -> PlatersResult<Self> {
         // Free least-squares TAN fit of the four pixel<->sky correspondences via
         // `fitsy`. The tangent point must land at the quad's centroid: a 4-star
-        // fit pinned to the far-off image centre is ill-conditioned, while the
+        // fit pinned to the far-off image center is ill-conditioned, while the
         // centroid-anchored free fit carries the field's true orientation and
         // parity at any rotation. The accepted pose is re-anchored to the image
-        // centre downstream.
+        // center downstream.
         let pixels: Vec<(f64, f64)> = image_stars.iter().map(|p| (p.x, p.y)).collect();
         let sky: Vec<(f64, f64)> = catalog_stars.iter().map(|s| (s.ra, s.dec)).collect();
         let opts = WcsFitOptions {
@@ -464,9 +449,15 @@ impl WcsHypothesis {
     /// # Errors
     /// Returns an error if the WCS parameters are invalid.
     pub fn projector(&self) -> PlatersResult<Projector> {
-        Ok(Projector {
-            wcs: self.create_wcs()?,
-        })
+        let header = self
+            .build_header()
+            .map_err(|e| Error::InvalidWcs(format!("Failed to build WCS header: {e}")))?;
+        let wcs = Wcs::from_header(&header, ' ')
+            .map_err(|e| Error::InvalidWcs(format!("Failed to parse WCS: {e}")))?
+            .ok_or_else(|| {
+                Error::InvalidWcs("Constructed header contained no celestial WCS".to_string())
+            })?;
+        Ok(Projector { wcs })
     }
 
     /// Return an equivalent hypothesis whose reference pixel (CRPIX) is the
@@ -551,12 +542,6 @@ impl WcsHypothesis {
     /// Returns an error if the projection fails.
     pub fn pixel_to_sky(&self, pixel: PixelCoord) -> PlatersResult<SkyCoord> {
         self.projector()?.pixel_to_sky(pixel)
-    }
-
-    /// Get pixel scale in degrees per pixel (derived from the CD matrix).
-    #[must_use]
-    pub fn scale_deg_per_pixel(&self) -> f64 {
-        self.scale_arcsec_per_pixel() / 3600.0
     }
 
     /// Image parity: the sign of the CD matrix determinant.

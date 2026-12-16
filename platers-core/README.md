@@ -21,7 +21,7 @@ let solution = PlateSolver::new(index, config).solve(&field)?;
 ```
 
 Runnable examples are in `examples/`. Building an index is the job of the
-`platers-build` crate.
+`build` module, driven by the `platers-cli` build subcommands.
 
 Part of the [Platers](https://github.com/ddahlen/platers) workspace; see the
 workspace readme for the full pipeline. Licensed under MIT OR Apache-2.0.

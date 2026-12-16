@@ -11,9 +11,12 @@
 use crate::{
     catalog_index::CatalogIndex,
     errors::{Error, PlatersResult},
-    geometry::{compute_hash_code_pixels_with_permutation, compute_hash_code_sky_with_permutation},
-    index::{IndexSet, LoadedIndex, QuadMatch},
-    query::{ImageQuad, ImageQuadGenerator, PositionHint, QueryConfig},
+    geometry::{
+        chord_sq_for_angle, compute_hash_code_pixels_with_permutation,
+        compute_hash_code_sky_with_permutation,
+    },
+    index::{band_is_primary, IndexSet, LoadedIndex},
+    query::{ImageQuad, ImageQuadPool, QueryConfig, ScaleRange},
     refinement::{IterativeRefiner, RefinementConfig, RefinementResult},
     types::{DetectedField, DetectedStar, PixelCoord, SkyCoord, Star},
     verification::{VerificationConfig, VerificationResult, Verifier},
@@ -33,19 +36,22 @@ const EARLY_TERMINATION_THRESHOLD: f64 = 20.0;
 const MIN_REALISTIC_SCALE: f64 = 0.01;
 /// Reject hypotheses implying an unrealistically large pixel scale (arcsec/px).
 const MAX_REALISTIC_SCALE: f64 = 20.0;
-/// Image quads processed per interleaved match+verify chunk. Balances
+/// Most hypotheses the primary-tier pass of a scale-hinted solve may verify
+/// before the search widens to every tier matching the scale.
+const PRIMARY_PASS_HYPOTHESES: usize = 20_000;
+/// Most image quads processed per interleaved match+verify chunk. Balances
 /// early-exit latency (smaller = stop sooner) against per-chunk overhead.
 const INTERLEAVE_CHUNK: usize = 256;
+/// Size of the first chunk; each later chunk doubles, up to
+/// [`INTERLEAVE_CHUNK`]. Every quad of a chunk is matched against the index
+/// before any is verified, and one match against a large all-sky index costs
+/// far more than generating the quad, so a field that solves on its first few
+/// quads should not pay for a full chunk. Chunk boundaries do not change which
+/// candidate wins -- that is always the first, in quad order, to pass.
+const INTERLEAVE_CHUNK_START: usize = 8;
 /// Cap on catalog-quad candidates kept per image quad (closest by hash
 /// distance). See the selectivity note in `chunk_candidates`.
 const MAX_MATCHES_PER_QUAD: usize = 16;
-/// Near-neighbours per anchor for image-side quad generation. The *builder*
-/// enumerates each anchor's 12 nearest stars at the tier's own density; the
-/// image list carries ~2x that density (the uniformization slack) plus
-/// non-catalog contaminants, so covering the same *angular* neighbourhood --
-/// and with it the tier's widest quads, whose companions rank ~20th-40th
-/// nearest at image density -- needs a proportionally larger count.
-const IMAGE_MAX_NEIGHBORS: usize = 30;
 
 /// A candidate image-quad <-> catalog-quad correspondence awaiting verification.
 #[derive(Debug, Clone)]
@@ -92,24 +98,49 @@ pub struct SolveResult {
     pub refinement: Option<RefinementResult>,
 }
 
-/// Statistics about query performance.
-#[non_exhaustive]
-#[derive(Debug, Clone)]
-pub struct QueryStats {
-    /// Number of image quads generated
-    pub num_image_quads: usize,
+/// Explain why no index was selected: what quad sizes the field needs and what
+/// the loaded indices hold.
+fn no_matching_index_message(
+    field: &DetectedField,
+    scale_range: Option<&ScaleRange>,
+    index_set: &IndexSet,
+) -> String {
+    let Some(scale) = scale_range else {
+        return "No indices are loaded".to_string();
+    };
+    let (s_lo, s_hi) = (scale.min_arcsec_per_pixel, scale.max_arcsec_per_pixel);
+    let short_side = field.width.min(field.height) as f64;
+    let side_lo = short_side * s_lo / 60.0;
+    let side_hi = short_side * s_hi / 60.0;
+    let mut bands: Vec<(f64, f64)> = index_set
+        .all_indices()
+        .iter()
+        .map(|i| (i.diameter_range.0 * 60.0, i.diameter_range.1 * 60.0))
+        .collect();
+    bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    bands.dedup();
+    let have = if bands.is_empty() {
+        "no index files were found for this field".to_string()
+    } else {
+        let list: Vec<String> = bands
+            .iter()
+            .map(|(lo, hi)| format!("{lo:.1}-{hi:.1}'"))
+            .collect();
+        format!("the loaded indices hold quads of {}", list.join(", "))
+    };
+    format!(
+        "No indices match the scale range: a field {side_lo:.1}-{side_hi:.1}' across (short side) \
+         is best served by index tiers whose largest quad is {:.1}-{:.1}', but {have}",
+        crate::index::PRIMARY_QUAD_FRACTION_LO * side_lo,
+        crate::index::PRIMARY_QUAD_FRACTION_HI * side_hi,
+    )
+}
 
-    /// Number of catalog quads checked
-    pub num_catalog_quads_checked: usize,
-
-    /// Number of indices searched
-    pub num_indices_searched: usize,
-
-    /// Number of indices skipped (due to scale filtering)
-    pub num_indices_skipped: usize,
-
-    /// Number of WCS hypotheses generated
-    pub num_hypotheses: usize,
+/// Whether verification result `a` is a better solution than `b`: one that
+/// passes the acceptance threshold beats one that does not, then the higher
+/// log-odds wins.
+fn outranks(a: &VerificationResult, b: &VerificationResult) -> bool {
+    (a.passes_threshold, a.log_odds) > (b.passes_threshold, b.log_odds)
 }
 
 /// High-level plate solver.
@@ -123,13 +154,6 @@ pub struct PlateSolver {
 
     /// Verification configuration
     verification_config: VerificationConfig,
-
-    /// If set, the solver loads *tiled* index files lazily from this directory on
-    /// each solve -- only the tiles under the field (by scale + position cone) are
-    /// read into memory. This is how an all-sky tiled index stays affordable: the
-    /// directory may be enormous, but a solve touches only a few tiles. When
-    /// `None`, the pre-loaded `index_set` is used as-is.
-    tile_dir: Option<PathBuf>,
 }
 
 impl PlateSolver {
@@ -140,7 +164,6 @@ impl PlateSolver {
             index_set,
             config,
             verification_config: VerificationConfig::default(),
-            tile_dir: None,
         }
     }
 
@@ -155,128 +178,7 @@ impl PlateSolver {
             index_set,
             config,
             verification_config,
-            tile_dir: None,
         }
-    }
-
-    /// Create a solver over a **tiled** index directory: each solve lazily loads
-    /// only the tile files under its field (see the `tile_dir` field). Requires a
-    /// position hint in the query config -- that's what selects the tiles.
-    #[must_use]
-    pub fn from_tile_directory(
-        tile_dir: PathBuf,
-        config: QueryConfig,
-        verification_config: VerificationConfig,
-    ) -> Self {
-        Self {
-            index_set: IndexSet::new(),
-            config,
-            verification_config,
-            tile_dir: Some(tile_dir),
-        }
-    }
-
-    /// Blind solve: find the field with **no position hint**, by scanning the
-    /// tiled index's files in batches and running a coarse solve over each batch,
-    /// stopping at the first batch that yields a confident pose. Each tile is read
-    /// exactly once (we iterate the files, not overlapping sky cones), so this is
-    /// a single linear pass over the index with early exit. Correct because the
-    /// quad *match* localizes the field -- a batch without the field yields no
-    /// passing hypothesis.
-    ///
-    /// On a hit, a final hinted [`solve`](Self::solve) is run at the located
-    /// centre to load the full neighbourhood and refine; a spurious hit (which
-    /// then fails to re-solve) is skipped and the scan continues.
-    ///
-    /// **For fast blind, point this at a directory of merged `allsky_...` per-scale
-    /// indices** (see `platers_build::merge_scale_indices`): one balanced tree per
-    /// scale means a handful of files instead of thousands of tiles, so the scan
-    /// is one batch rather than a sky-wide sweep -- dramatically fewer tree
-    /// descents. Pointing at the fine per-tile directory still works
-    /// (RAM-bounded, each tile read once) but is much slower when the field
-    /// isn't near the front of the scan order.
-    ///
-    /// Requires a tiled directory ([`from_tile_directory`](Self::from_tile_directory));
-    /// a **scale hint is strongly recommended**. Any position hint is ignored.
-    ///
-    /// # Errors
-    /// Returns an error if not in tiled mode, or if no batch yields a confident
-    /// solution (the field isn't covered by the index, or is unsolvable).
-    pub fn solve_blind(&self, field: &DetectedField) -> PlatersResult<SolveResult> {
-        /// Tiles loaded (in parallel) and searched together per scan step.
-        const BLIND_BATCH: usize = 128;
-
-        let Some(dir) = self.tile_dir.clone() else {
-            return Err(Error::ValueError(
-                "blind solving requires a tiled index directory (PlateSolver::from_tile_directory)"
-                    .to_string(),
-            ));
-        };
-        let scale_range = self
-            .config
-            .scale_hint
-            .as_ref()
-            .map(|s| (s.min_arcsec_per_pixel, s.max_arcsec_per_pixel));
-
-        let paths = crate::index::matching_tile_paths(&dir, field.width, scale_range)?;
-        if paths.is_empty() {
-            return Err(Error::NoSolution(
-                "blind solve: no index tiles match the image scale".to_string(),
-            ));
-        }
-        info!(
-            "Blind: scanning {} tiles in batches of {BLIND_BATCH}",
-            paths.len()
-        );
-
-        for batch in paths.chunks(BLIND_BATCH) {
-            // Load this batch of tiles in parallel (deserialization dominates the
-            // scan; a corrupt tile is skipped rather than aborting the blind solve).
-            let loaded: Vec<LoadedIndex> = batch
-                .par_iter()
-                .filter_map(|path| LoadedIndex::open(path).ok())
-                .collect();
-            let mut set = IndexSet::new();
-            for idx in loaded {
-                set.add(idx);
-            }
-            // Scout: coarse solve over just this batch, no position hint.
-            let mut config = self.config.clone();
-            config.position_hint = None;
-            let scout = Self {
-                index_set: set,
-                config,
-                verification_config: self.verification_config.clone(),
-                tile_dir: None,
-            };
-            let Ok(coarse) = scout.solve_coarse(field) else {
-                continue;
-            };
-
-            // Confident hit: re-solve hinted at the located centre to pull in the
-            // full neighbourhood and refine. If that fails, the hit was spurious;
-            // keep scanning.
-            let c = coarse.wcs.center;
-            info!("Blind: candidate match near ({:.3}, {:.3})", c.ra, c.dec);
-            let mut hinted = self.config.clone();
-            hinted.position_hint = Some(PositionHint {
-                ra: c.ra,
-                dec: c.dec,
-                radius: 1.0,
-            });
-            let solver = Self {
-                index_set: IndexSet::new(),
-                config: hinted,
-                verification_config: self.verification_config.clone(),
-                tile_dir: Some(dir.clone()),
-            };
-            if let Ok(result) = solver.solve(field) {
-                return Ok(result);
-            }
-        }
-        Err(Error::NoSolution(
-            "blind solve: no confident match found across the index".to_string(),
-        ))
     }
 
     /// Coarse solve only (Stage 1): quad matching + verification, returning the
@@ -297,15 +199,19 @@ impl PlateSolver {
     /// # Errors
     /// Returns an error if no solution can be found or if there are I/O errors.
     pub fn solve_coarse(&self, field: &DetectedField) -> PlatersResult<SolveResult> {
-        // Stage 1 -- index selection. Derive the scale/cone filters, load the index
-        // files they select, and pick the sub-indices to search. `owner` keeps any
-        // lazily-loaded tile set alive for the rest of this solve; `indices_to_search`
-        // borrows from it (or from the pre-loaded set), so both stay in this scope.
-        let (scale_range, cone) = self.compute_filters(field);
-        let owner = self.load_index_owner(field.width, scale_range, cone)?;
-        let index_set: &IndexSet = owner.as_ref().unwrap_or(&self.index_set);
-        let indices_to_search: Vec<&LoadedIndex> =
-            index_set.select_for(field.width, scale_range, cone);
+        // Stage 1 -- index selection. Derive the scale/cone filters and pick the
+        // tiers to search.
+        let scale_range = self.config.scale_hint.as_ref();
+        if let Some(sr) = scale_range {
+            info!(
+                "Using scale hint: {:.4} - {:.4} arcsec/pixel",
+                sr.min_arcsec_per_pixel, sr.max_arcsec_per_pixel
+            );
+        }
+        let cone = self.position_cone(field);
+        let index_set = &self.index_set;
+        let short_side = field.width.min(field.height);
+        let indices_to_search: Vec<&LoadedIndex> = index_set.select_for(short_side, scale_range);
 
         info!(
             "Searching {} indices (of {} total)",
@@ -314,17 +220,89 @@ impl PlateSolver {
         );
 
         if indices_to_search.is_empty() {
-            return Err(Error::NoSolution(
-                "No indices match the scale range".to_string(),
-            ));
+            return Err(Error::NoSolution(no_matching_index_message(
+                field,
+                scale_range,
+                index_set,
+            )));
         }
 
+        // Search the **primary** tiers first: the (two) tiers whose largest quad
+        // spans 30-60% of the field's short side. They are the coarsest tiers
+        // whose quads fit the frame, so they hold the fewest, brightest stars
+        // per field, and an index built for this field size is densest in
+        // quads exactly there. Fewer tiers also means fewer tree searches per
+        // image quad and an undivided quad budget. If they give no solution,
+        // fall through to every tier that matches the scale, with whatever is
+        // left of the hypothesis budget.
+        let mut spent = 0;
+        if let Some(sr) = scale_range {
+            let primary: Vec<&LoadedIndex> = indices_to_search
+                .iter()
+                .copied()
+                .filter(|idx| band_is_primary(idx.diameter_range.1, short_side, sr))
+                .collect();
+            if !primary.is_empty() && primary.len() < indices_to_search.len() {
+                info!(
+                    "Trying {} primary tier file(s) first (of {} matching the scale)",
+                    primary.len(),
+                    indices_to_search.len()
+                );
+                // A small share of the budget: the primary tiers solve a field
+                // early or not at all, and a field they cannot solve is often
+                // solved at once by the larger quads of a coarser tier.
+                let budget = PRIMARY_PASS_HYPOTHESES.min(self.config.max_hypotheses / 2);
+                let (result, tested) = self.search_indices(field, &primary, cone, budget);
+                if result.is_ok() {
+                    return result;
+                }
+                spent = tested;
+                info!("Primary tiers gave no solution; searching every matching tier");
+            }
+        }
+        let (result, _) = self.search_indices(
+            field,
+            &indices_to_search,
+            cone,
+            self.config.max_hypotheses - spent,
+        );
+        result.map(|mut r| {
+            r.num_hypotheses_tested += spent;
+            r
+        })
+    }
+
+    /// Stages 2-6 of [`solve_coarse`](Self::solve_coarse) over a chosen set of
+    /// indices: generate image quads for their grids, match, verify, and
+    /// assemble the coarse result. Verifies at most `budget` hypotheses and
+    /// also returns how many it did verify.
+    fn search_indices(
+        &self,
+        field: &DetectedField,
+        indices_to_search: &[&LoadedIndex],
+        cone: Option<(SkyCoord, f64)>,
+        budget: usize,
+    ) -> (PlatersResult<SolveResult>, usize) {
         // Stage 2 -- uniformize the field and generate image quads, pooling over
-        // every selected scale tier's grid (see `generate_image_quads`).
-        let image_quads = self.generate_image_quads(field, &indices_to_search)?;
+        // every selected scale tier's grid (see `ImageQuadPool::for_indices`).
+        // Quads are produced on demand: a solve usually succeeds within the
+        // first few, and a rich field has hundreds of thousands.
+        let mut image_quads =
+            match ImageQuadPool::for_indices(field, indices_to_search, &self.config) {
+                Ok(pool) => pool,
+                Err(e) => return (Err(e), 0),
+            };
+        if image_quads.chunk(0, 1).is_empty() {
+            return (
+                Err(Error::InsufficientData(
+                    "No valid quads could be generated from detected stars".to_string(),
+                )),
+                0,
+            );
+        }
 
         // Stage 4 -- build the catalog spatial index once for verification.
-        let catalog_index = self.build_catalog_index(&indices_to_search);
+        let catalog_index = CatalogIndex::from_indices(indices_to_search);
 
         // Stage 5 -- interleaved match + verify with early termination, in two
         // passes. Pass 1 is breadth-first: only each image quad's closest-by-hash
@@ -332,267 +310,73 @@ impl PlateSolver {
         // when a dense hash region floods the tolerance ball (the true match is
         // almost always the closest candidate). Pass 2 (only if pass 1 found
         // nothing) descends into the full tolerance ball, depth-first. The
-        // `max_hypotheses` ceiling is per SOLVE, not per pass: pass 2 gets only
-        // whatever pass 1 left unspent.
+        // budget is shared: pass 2 gets only whatever pass 1 left unspent.
+        //
+        // With a position hint the cone has already emptied the tolerance
+        // ball, so one full-ball pass tests everything both passes would and
+        // matches each image quad against the index once instead of twice.
+        let closest_first = cone.is_none();
         let mut outcome = self.search_chunked(
-            &image_quads,
-            &indices_to_search,
+            &mut image_quads,
+            indices_to_search,
             &catalog_index,
             field,
             cone,
-            true,
-            self.config.max_hypotheses,
+            closest_first,
+            budget,
         );
-        if !outcome
-            .best_result
-            .as_ref()
-            .is_some_and(|r| r.passes_threshold)
+        if closest_first
+            && !outcome
+                .best_result
+                .as_ref()
+                .is_some_and(|r| r.passes_threshold)
         {
             let deep = self.search_chunked(
-                &image_quads,
-                &indices_to_search,
+                &mut image_quads,
+                indices_to_search,
                 &catalog_index,
                 field,
                 cone,
                 false,
-                self.config
-                    .max_hypotheses
-                    .saturating_sub(outcome.num_hypotheses_tested),
+                budget.saturating_sub(outcome.num_hypotheses_tested),
             );
             outcome = SearchOutcome {
                 num_hypotheses_tested: outcome.num_hypotheses_tested + deep.num_hypotheses_tested,
                 num_quads_matched: outcome.num_quads_matched.max(deep.num_quads_matched),
                 best_log_odds: outcome.best_log_odds.max(deep.best_log_odds),
                 best_result: match (outcome.best_result, deep.best_result) {
-                    (Some(a), Some(b)) => Some(if a.log_odds >= b.log_odds { a } else { b }),
+                    (Some(a), Some(b)) => Some(if outranks(&b, &a) { b } else { a }),
                     (a, b) => a.or(b),
                 },
             };
         }
 
         // Stage 6 -- assemble the coarse result (re-anchored to the image center).
-        Self::assemble_coarse_result(outcome, &indices_to_search, image_quads.len())
+        let tested = outcome.num_hypotheses_tested;
+        (
+            Self::assemble_coarse_result(outcome, indices_to_search, image_quads.generated()),
+            tested,
+        )
     }
 
-    /// Stage 1a (see [`solve_coarse`](Self::solve_coarse)): derive the scale-range
-    /// and sky-cone filters from the query hints. The cone covers the hint
+    /// The sky cone a quad match must fall in, from the position hint: the hint
     /// uncertainty plus the field's own angular half-diagonal (so every in-field
-    /// star is reachable) and prunes *tiled* index files to the few tiles the field
-    /// can touch; for monolithic all-sky indices it's a no-op.
-    fn compute_filters(
-        &self,
-        field: &DetectedField,
-    ) -> (Option<(f64, f64)>, Option<(SkyCoord, f64)>) {
-        let scale_range = self
-            .config
-            .scale_hint
-            .as_ref()
-            .map(|s| (s.min_arcsec_per_pixel, s.max_arcsec_per_pixel));
-        let cone = self.config.position_hint.as_ref().map(|hint| {
-            // Field size needs a pixel scale; use the scale hint midpoint, or a
-            // conservative default when blind in scale.
-            let scale_arcsec = scale_range.map_or(2.0, |(lo, hi)| f64::midpoint(lo, hi));
-            let field_half_diag_deg = 0.5 * field.diagonal_px() * scale_arcsec / 3600.0;
-            (
-                SkyCoord::new_normalized(hint.ra, hint.dec),
-                hint.radius + field_half_diag_deg + 0.1,
-            )
+    /// star is reachable). `None` without a position hint.
+    fn position_cone(&self, field: &DetectedField) -> Option<(SkyCoord, f64)> {
+        let hint = self.config.position_hint.as_ref()?;
+        // Field size needs a pixel scale; use the scale hint midpoint, or a
+        // conservative default when blind in scale.
+        let scale_arcsec = self.config.scale_hint.as_ref().map_or(2.0, |s| {
+            f64::midpoint(s.min_arcsec_per_pixel, s.max_arcsec_per_pixel)
         });
-
-        if let Some((lo, hi)) = scale_range {
-            info!("Using scale hint: {lo:.4} - {hi:.4} arcsec/pixel");
-        }
-        if let Some((c, r)) = cone {
-            info!(
-                "Using position cone: {r:.3} deg around ({:.4}, {:.4})",
-                c.ra, c.dec
-            );
-        }
-        (scale_range, cone)
-    }
-
-    /// Stage 1b (see [`solve_coarse`](Self::solve_coarse)): in tiled mode, lazily
-    /// load only the tile files under the field and return them (the caller keeps
-    /// them alive); in pre-loaded mode return `None` so the caller uses
-    /// `self.index_set`.
-    fn load_index_owner(
-        &self,
-        image_width: usize,
-        scale_range: Option<(f64, f64)>,
-        cone: Option<(SkyCoord, f64)>,
-    ) -> PlatersResult<Option<IndexSet>> {
-        let Some(dir) = &self.tile_dir else {
-            return Ok(None);
-        };
-        let set = IndexSet::load_tiles_for(dir, image_width, scale_range, cone)?;
+        // In f64 so absurd dimensions cannot overflow the integer square.
+        let diagonal_px = (field.width as f64).hypot(field.height as f64);
+        let radius = hint.radius + 0.5 * diagonal_px * scale_arcsec / 3600.0 + 0.1;
         info!(
-            "Lazy-loaded {} tile file(s) from {}",
-            set.len(),
-            dir.display()
+            "Using position cone: {radius:.3} deg around ({:.4}, {:.4})",
+            hint.ra, hint.dec
         );
-        Ok(Some(set))
-    }
-
-    /// Stage 2+3 (see [`solve_coarse`](Self::solve_coarse)): uniformize the field
-    /// and generate image quads.
-    ///
-    /// With a scale hint, the field is uniformized to brightest-per-HEALPix-cell to
-    /// mirror how the index selected stars. A single grid can't serve every case:
-    /// a *coarse* grid keeps only the few bright, widely-spaced stars (right for a
-    /// deep survey frame, whose fainter detections aren't in the catalog), while a
-    /// *fine* grid keeps many stars (right for a dense field that needs the
-    /// redundancy). The selected index spans several scale tiers, each with its own
-    /// grid -- so we uniformize and generate at **every** distinct tier grid and pool
-    /// the quads. The pool then covers all scales, and -- critically -- depends only
-    /// on *which* tiers are present, not on their order, so a tiled directory and a
-    /// merged all-sky set produce identical quads. Without a scale hint, falls back
-    /// to one global pass.
-    fn generate_image_quads(
-        &self,
-        field: &DetectedField,
-        indices_to_search: &[&LoadedIndex],
-    ) -> PlatersResult<Vec<ImageQuad>> {
-        // Adaptive quad budget. Generation order is brightness-local, so the rank
-        // of the *true* quad grows with how many stars compete to anchor quads: a
-        // sparse field surfaces it within a few thousand draws, while a rich
-        // deep-survey frame can bury it past 100k. Scale the budget with the
-        // participating star count, with a floor so tiny fields still get enough
-        // draws, and clamp to `max_quads_to_try` (the ceiling) so a dense field
-        // can't blow up runtime.
-        const QUADS_PER_STAR: usize = 1500;
-        const MIN_QUAD_BUDGET: usize = 50_000;
-        let ceiling = self.config.max_quads_to_try;
-        let budget =
-            (field.stars.len() * QUADS_PER_STAR).clamp(MIN_QUAD_BUDGET.min(ceiling), ceiling);
-        let mut image_quads = Vec::new();
-
-        let Some(ref scale_range) = self.config.scale_hint else {
-            // No scale: one global pass, truncated to `max_stars_for_quads`.
-            let mut quad_gen =
-                ImageQuadGenerator::new(field.stars.clone(), self.config.max_stars_for_quads);
-            while image_quads.len() < budget {
-                match quad_gen.next_quad() {
-                    Some(q) => image_quads.push(q),
-                    None => break,
-                }
-            }
-            if image_quads.is_empty() {
-                return Err(Error::InsufficientData(
-                    "No valid quads could be generated from detected stars".to_string(),
-                ));
-            }
-            return Ok(image_quads);
-        };
-
-        let pixel_scale = f64::midpoint(
-            scale_range.min_arcsec_per_pixel,
-            scale_range.max_arcsec_per_pixel,
-        );
-
-        // Distinct tier grids (depth, stars_per_cell) with each grid's own
-        // widest quad diameter, order-independent. The generation radius must be
-        // TIER-LOCAL, mirroring the builder: with one global (widest-tier)
-        // radius, the brightness-capped neighbour list of every anchor fills
-        // with far-but-bright stars and a fine tier's genuinely local quads
-        // become unreachable.
-        let mut grids: Vec<(u8, usize, f64)> = Vec::new();
-        for index in indices_to_search {
-            let key = (index.config.healpix_depth, index.config.stars_per_cell);
-            let diam = index.diameter_range.1;
-            match grids.iter_mut().find(|(d, s, _)| (*d, *s) == key) {
-                Some((_, _, max_diam)) => *max_diam = max_diam.max(diam),
-                None => grids.push((key.0, key.1, diam)),
-            }
-        }
-        grids.sort_unstable_by_key(|&(d, s, _)| (d, s));
-        if !grids.iter().any(|&(_, _, diam)| diam > 0.0) {
-            return Err(Error::InsufficientData(
-                "No valid quads could be generated from detected stars".to_string(),
-            ));
-        }
-        let per_grid = (budget / grids.len().max(1)).max(1);
-
-        for &(depth, stars_per_cell, max_diam_deg) in &grids {
-            let radius_px = (max_diam_deg * 3600.0 / pixel_scale) * 1.2;
-            if radius_px <= 0.0 {
-                continue;
-            }
-            let cell_arcsec = crate::spatial::HealPixGrid::new(depth)
-                .map_or(0.0, |g| g.cell_size_degrees())
-                * 3600.0;
-            // Keep 2x the index's per-cell count: the image's brightness ordering
-            // is in the *detector's* band, the index's in catalog G, and in a
-            // crowded cell (many stars within the band-difference scatter) the
-            // per-cell winners diverge -- the index's choices must survive the
-            // reshuffle or no shared quad exists. High-airmass survey frames at
-            // low galactic latitude are the worst case (extinction reorders by
-            // up to a magnitude).
-            let keep_per_cell = stars_per_cell * 2;
-            let uniform = if cell_arcsec > 0.0 {
-                crate::query::uniformize_field(
-                    &field.stars,
-                    field.width,
-                    field.height,
-                    cell_arcsec,
-                    pixel_scale,
-                    keep_per_cell,
-                )
-            } else {
-                field.stars.clone()
-            };
-            let mut quad_gen = ImageQuadGenerator::new_local(
-                uniform.clone(),
-                uniform.len(),
-                radius_px,
-                IMAGE_MAX_NEIGHBORS,
-            );
-            let mut from_grid = 0;
-            while from_grid < per_grid && image_quads.len() < budget {
-                match quad_gen.next_quad() {
-                    Some(q) => {
-                        image_quads.push(q);
-                        from_grid += 1;
-                    }
-                    None => break,
-                }
-            }
-        }
-
-        if image_quads.is_empty() {
-            return Err(Error::InsufficientData(
-                "No valid quads could be generated from detected stars".to_string(),
-            ));
-        }
-        info!(
-            "Generated {} image quads (pooled over {} tier grid(s), budget {} for {} stars)",
-            image_quads.len(),
-            grids.len(),
-            budget,
-            field.stars.len()
-        );
-        Ok(image_quads)
-    }
-
-    /// Stage 4 (see [`solve_coarse`](Self::solve_coarse)): build the catalog spatial
-    /// index over all selected sub-indices once, so verification does O(log n)
-    /// nearest-neighbor lookups instead of a per-hypothesis linear scan. When a
-    /// position hint is given, bound the index to that region up front so the tree
-    /// (and queries) stay small.
-    fn build_catalog_index(&self, indices_to_search: &[&LoadedIndex]) -> CatalogIndex {
-        let catalog_index = if let Some(ref hint) = self.config.position_hint {
-            let full = CatalogIndex::from_indices(indices_to_search);
-            // Pad the hint radius so stars near the image edges are still included
-            // for any plausible pointing within the hint.
-            let nearby = full.stars_near(
-                SkyCoord::new_normalized(hint.ra, hint.dec),
-                hint.radius + 1.0,
-            );
-            CatalogIndex::new(nearby)
-        } else {
-            CatalogIndex::from_indices(indices_to_search)
-        };
-        info!("Catalog index built with {} stars", catalog_index.len());
-        catalog_index
+        Some((SkyCoord::new_normalized(hint.ra, hint.dec), radius))
     }
 
     /// Stage 5 (see [`solve_coarse`](Self::solve_coarse)): interleaved match +
@@ -621,7 +405,7 @@ impl PlateSolver {
     )]
     fn search_chunked(
         &self,
-        image_quads: &[ImageQuad],
+        image_quads: &mut ImageQuadPool<'_>,
         indices_to_search: &[&LoadedIndex],
         catalog_index: &CatalogIndex,
         field: &DetectedField,
@@ -639,8 +423,7 @@ impl PlateSolver {
             return outcome;
         }
         info!(
-            "Matching {} image quads against {} indices (interleaved, {})...",
-            image_quads.len(),
+            "Matching image quads against {} indices (interleaved, {})...",
             indices_to_search.len(),
             if best_only {
                 "closest candidates"
@@ -651,13 +434,22 @@ impl PlateSolver {
 
         let verifier = Verifier::new(self.verification_config.clone());
         let num_tested = AtomicUsize::new(0);
-        // Best-so-far as (log_odds, candidate ordinal, result). Ties in log-odds
-        // break toward the earlier candidate, so the kept result is a function of
-        // the candidate order alone, never of which thread locked first.
-        let best_slot: Mutex<(f64, usize, Option<VerificationResult>)> =
-            Mutex::new((f64::NEG_INFINITY, usize::MAX, None));
+        // Best-so-far as (candidate ordinal, result). Ties break toward the
+        // earlier candidate, so the kept result is a function of the candidate
+        // order alone, never of which thread locked first.
+        let best_slot: Mutex<(usize, Option<VerificationResult>)> = Mutex::new((usize::MAX, None));
 
-        for chunk in image_quads.chunks(INTERLEAVE_CHUNK) {
+        let mut start = 0;
+        let mut chunk_size = INTERLEAVE_CHUNK_START;
+        loop {
+            // The next chunk of image quads, generated now if this is the first
+            // pass to reach it.
+            let chunk = image_quads.chunk(start, chunk_size);
+            if chunk.is_empty() {
+                break;
+            }
+            start += chunk.len();
+            chunk_size = (chunk_size * 2).min(INTERLEAVE_CHUNK);
             // Build this chunk's candidate correspondences (match + canonical
             // ordering), bounding the up-front match cost to the chunk.
             let candidates = self.chunk_candidates(chunk, indices_to_search, cone, best_only);
@@ -694,15 +486,22 @@ impl PlateSolver {
                     let Some(wcs) = self.hypothesis_from(candidate, field) else {
                         return;
                     };
-                    let result = verifier.verify(&wcs, &field.stars, catalog_index);
+                    let result = verifier.verify_excluding(
+                        &wcs,
+                        &field.stars,
+                        catalog_index,
+                        &candidate.image_coords,
+                    );
                     let tested_count = num_tested.fetch_add(1, Ordering::Relaxed) + 1;
 
                     {
                         let mut best = best_slot
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if result.log_odds > best.0 || (result.log_odds == best.0 && base + i < best.1)
-                        {
+                        let better = best.1.as_ref().is_none_or(|kept| {
+                            outranks(&result, kept) || (!outranks(kept, &result) && base + i < best.0)
+                        });
+                        if better {
                             debug!(
                                 "New best #{}: log_odds={:.2}, matches={}, center=({:.3}, {:.3}), scale={:.4}",
                                 tested_count,
@@ -712,7 +511,7 @@ impl PlateSolver {
                                 wcs.center.dec,
                                 wcs.scale_arcsec_per_pixel()
                             );
-                            *best = (result.log_odds, base + i, Some(result.clone()));
+                            *best = (base + i, Some(result.clone()));
                         }
                     }
 
@@ -742,21 +541,28 @@ impl PlateSolver {
                     .count();
                 num_tested.store(tested_at_chunk_start + serial_tested, Ordering::Relaxed);
                 if let Some(wcs) = self.hypothesis_from(&candidates[w], field) {
-                    let result = verifier.verify(&wcs, &field.stars, catalog_index);
+                    let result = verifier.verify_excluding(
+                        &wcs,
+                        &field.stars,
+                        catalog_index,
+                        &candidates[w].image_coords,
+                    );
                     let mut best = best_slot
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *best = (result.log_odds, base + w, Some(result));
+                    *best = (base + w, Some(result));
                 }
                 break;
             }
         }
 
-        let (best_log_odds, _, best_result) = best_slot
+        let (_, best_result) = best_slot
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         outcome.num_hypotheses_tested = num_tested.into_inner();
-        outcome.best_log_odds = best_log_odds;
+        outcome.best_log_odds = best_result
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |r| r.log_odds);
         outcome.best_result = best_result;
         outcome
     }
@@ -776,27 +582,17 @@ impl PlateSolver {
             field.height,
         )
         .ok()?;
-        let (scale_lo, scale_hi) = self.scale_bounds();
+        // The scale hint clamped to the physically realistic bounds, or those
+        // bounds alone when solving blind in scale.
+        let hint = self.config.scale_hint.as_ref();
+        let scale_lo = hint.map_or(MIN_REALISTIC_SCALE, |r| {
+            r.min_arcsec_per_pixel.max(MIN_REALISTIC_SCALE)
+        });
+        let scale_hi = hint.map_or(MAX_REALISTIC_SCALE, |r| {
+            r.max_arcsec_per_pixel.min(MAX_REALISTIC_SCALE)
+        });
         let scale = wcs.scale_arcsec_per_pixel();
-        if scale < scale_lo || scale > scale_hi {
-            return None;
-        }
-        Some(wcs)
-    }
-
-    /// The acceptable pixel-scale range for a hypothesis: the scale hint clamped
-    /// to the physically realistic bounds, or the realistic bounds alone when
-    /// solving blind in scale.
-    fn scale_bounds(&self) -> (f64, f64) {
-        self.config
-            .scale_hint
-            .as_ref()
-            .map_or((MIN_REALISTIC_SCALE, MAX_REALISTIC_SCALE), |r| {
-                (
-                    r.min_arcsec_per_pixel.max(MIN_REALISTIC_SCALE),
-                    r.max_arcsec_per_pixel.min(MAX_REALISTIC_SCALE),
-                )
-            })
+        (scale_lo..=scale_hi).contains(&scale).then_some(wcs)
     }
 
     /// Match one chunk of image quads against the selected indices and return the
@@ -820,11 +616,20 @@ impl PlateSolver {
         // field's wall time, so match them in parallel. `flat_map_iter` keeps
         // the chunk's quad order, so the candidate stream (and therefore the
         // budget's reach) is identical to the serial version.
+        // The cone as a unit vector and a squared chord, so the test below needs
+        // no trigonometry per match.
+        let cone_chord = cone.map(|(center, radius_deg)| {
+            (
+                center.to_unit_vector(),
+                // A cone of 180 degrees or more is the whole sphere.
+                chord_sq_for_angle(radius_deg.clamp(0.0, 180.0).to_radians()),
+            )
+        });
         chunk
             .par_iter()
             .flat_map_iter(|image_quad| {
                 let mut candidates: Vec<CandidateMatch> = Vec::new();
-                let image_pixels = DetectedStar::array_to_pixel_coords(&image_quad.stars);
+                let image_pixels: [PixelCoord; 4] = image_quad.stars.map(Into::into);
                 let mirrored_pixels: [PixelCoord; 4] =
                     image_pixels.map(|p| PixelCoord { x: -p.x, y: p.y });
 
@@ -836,37 +641,37 @@ impl PlateSolver {
 
                     // Gather this quad-parity's tolerance-ball matches across
                     // every index, dropping matches outside the position cone.
-                    // The cone is the same padded one used to select tiles
-                    // (hint radius + the field's half-diagonal), so a quad
-                    // anchored near the frame edge of an off-center field is
-                    // never rejected here after the tile filter deliberately
-                    // included its region.
-                    let mut matches: Vec<QuadMatch> = Vec::new();
+                    // The cone is padded (hint radius + the field's
+                    // half-diagonal), so a quad anchored near the frame edge
+                    // of an off-center field is never rejected here.
+                    // Selection works on (hash distance, index, quad) triples;
+                    // the stars of a match are read only for the few kept.
+                    let mut matches: Vec<(f64, &LoadedIndex, usize)> = Vec::new();
                     for index in indices_to_search {
                         matches.extend(
                             index
-                                .find_matching_quads(&hash, self.config.hash_code_tolerance)
+                                .matching_quad_ids(&hash, self.config.hash_code_tolerance)
                                 .into_iter()
-                                .filter(|m| {
-                                    let Some((hint_center, radius)) = &cone else {
+                                .filter(|&(_, quad)| {
+                                    let Some((hint, chord_sq)) = &cone_chord else {
                                         return true;
                                     };
-                                    let catalog_sky = m.catalog_stars.map(|s| s.position);
-                                    SkyCoord::centroid_of_four(&catalog_sky)
-                                        .angular_distance(hint_center)
-                                        <= *radius
-                                }),
+                                    let c = index.quad_centroid(quad);
+                                    let d = [c[0] - hint[0], c[1] - hint[1], c[2] - hint[2]];
+                                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= *chord_sq
+                                })
+                                .map(|(distance, quad)| (distance, *index, quad)),
                         );
                     }
 
                     if best_only {
                         // Breadth-first pass: this quad-parity contributes only
                         // its single closest-by-hash candidate.
-                        if let Some(m) = matches
-                            .iter()
-                            .min_by(|a, b| a.hash_distance.total_cmp(&b.hash_distance))
+                        if let Some(&(_, index, quad)) =
+                            matches.iter().min_by(|a, b| a.0.total_cmp(&b.0))
                         {
-                            if let Some(c) = Self::candidate_from(m, &image_pixels, perm) {
+                            let stars = index.quad_stars(quad);
+                            if let Some(c) = Self::candidate_from(&stars, &image_pixels, perm) {
                                 candidates.push(c);
                             }
                         }
@@ -880,16 +685,14 @@ impl PlateSolver {
                     // enumeration are ever reached. The true match sits at
                     // noise-scale hash distance, so keep only the closest few:
                     // a flat cap over ALL searched indices, so the per-quad
-                    // budget does not multiply with the tile/tier count.
+                    // budget does not multiply with the tier count.
                     if matches.len() > MAX_MATCHES_PER_QUAD {
-                        matches.sort_by(|a, b| a.hash_distance.total_cmp(&b.hash_distance));
+                        matches.sort_by(|a, b| a.0.total_cmp(&b.0));
                         matches.truncate(MAX_MATCHES_PER_QUAD);
                     }
-                    candidates.extend(
-                        matches
-                            .iter()
-                            .filter_map(|m| Self::candidate_from(m, &image_pixels, perm)),
-                    );
+                    candidates.extend(matches.iter().filter_map(|&(_, index, quad)| {
+                        Self::candidate_from(&index.quad_stars(quad), &image_pixels, perm)
+                    }));
                 }
                 candidates
             })
@@ -900,11 +703,11 @@ impl PlateSolver {
     /// star order. `perm` indexes the four stars (identity is unchanged by the
     /// mirror). `None` if the catalog quad is degenerate.
     fn candidate_from(
-        quad_match: &QuadMatch,
+        catalog_stars: &[Star; 4],
         image_pixels: &[PixelCoord; 4],
         perm: [usize; 4],
     ) -> Option<CandidateMatch> {
-        let catalog_sky = quad_match.catalog_stars.map(|s| s.position);
+        let catalog_sky = catalog_stars.map(|s| s.position);
         let (_cat_hash, cat_perm) = compute_hash_code_sky_with_permutation(&catalog_sky).ok()?;
         Some(CandidateMatch {
             image_coords: [
@@ -993,33 +796,19 @@ impl PlateSolver {
     /// is returned instead, so a solvable field always yields a solution.
     ///
     /// For the unrefined coarse pose, use [`solve_coarse`](Self::solve_coarse);
-    /// to control the refinement parameters, use
+    /// to control the refinement, use
     /// [`solve_with_refinement`](Self::solve_with_refinement).
     ///
     /// # Errors
     /// Returns an error only if no coarse solution can be found.
     pub fn solve(&self, field: &DetectedField) -> PlatersResult<SolveResult> {
-        self.solve_with_refinement(field, None)
+        self.solve_with_refinement(field, None, None)
     }
 
-    /// Solve, then refine with an explicit refinement configuration.
-    ///
-    /// Same as [`solve`](Self::solve) but lets the caller supply a
-    /// [`RefinementConfig`] (`None` = default). Falls back to the coarse result
-    /// if refinement cannot run.
-    ///
-    /// # Errors
-    /// Returns an error only if no coarse solution can be found.
-    pub fn solve_with_refinement(
-        &self,
-        field: &DetectedField,
-        refinement_config: Option<RefinementConfig>,
-    ) -> PlatersResult<SolveResult> {
-        self.solve_with_refinement_against(field, refinement_config, None)
-    }
-
-    /// Solve, then refine against an external dense catalog instead of the index's
-    /// own embedded stars.
+    /// Solve, then refine with an explicit [`RefinementConfig`] (`None` =
+    /// default) and, optionally, against an external dense catalog instead of
+    /// the index's own embedded stars. Falls back to the coarse result if
+    /// refinement cannot run.
     ///
     /// The on-disk index stores only the *uniformized* (brightest-per-cell) subset
     /// of the catalog, which is all that quad matching needs. The final least-squares
@@ -1027,12 +816,11 @@ impl PlateSolver {
     /// solved center -- more matched stars, lower residuals. A caller that keeps the
     /// full catalog resident (e.g. the server) passes it here as a [`CatalogIndex`].
     ///
-    /// `external_catalog = None` reproduces [`solve_with_refinement`](Self::solve_with_refinement) exactly
-    /// (refine against the index's own stars), so existing callers are unaffected.
+    /// `external_catalog = None` refines against the index's own stars.
     ///
     /// # Errors
     /// Returns an error only if no coarse solution can be found.
-    pub fn solve_with_refinement_against(
+    pub fn solve_with_refinement(
         &self,
         field: &DetectedField,
         refinement_config: Option<RefinementConfig>,
@@ -1075,34 +863,11 @@ impl PlateSolver {
                 self.at_observation_epoch(external.stars_near(result.wcs.center, cone_radius)),
             )
         } else {
-            let scale_range = self
-                .config
-                .scale_hint
-                .as_ref()
-                .map(|s| (s.min_arcsec_per_pixel, s.max_arcsec_per_pixel));
-            let cone = Some((result.wcs.center, cone_radius));
-
-            // In tile mode `self.index_set` is empty, so load the tiles around the
-            // solved center lazily; otherwise reuse the pre-loaded set (scale-
-            // filtered -- each sub-index embeds its own catalog, so `all_indices()`
-            // would build a needlessly large tree). Refinement is best-effort: a
-            // tile-load failure just returns the coarse result.
-            let image_width = result.wcs.image_width;
-            let lazy_set;
-            let indices_to_use: Vec<&LoadedIndex> = if let Some(dir) = &self.tile_dir {
-                match IndexSet::load_tiles_for(dir, image_width, scale_range, cone) {
-                    Ok(set) => {
-                        lazy_set = set;
-                        lazy_set.all_indices().iter().collect()
-                    }
-                    Err(e) => {
-                        debug!("tile load for refinement failed ({e}); returning coarse result");
-                        return result;
-                    }
-                }
-            } else {
-                self.index_set.select_for(image_width, scale_range, cone)
-            };
+            let scale_range = self.config.scale_hint.as_ref();
+            // Only the tiers that suit the field: each embeds its own stars,
+            // so every tier would be a needlessly large set.
+            let short_side = result.wcs.image_width.min(result.wcs.image_height);
+            let indices_to_use = self.index_set.select_for(short_side, scale_range);
             let full = CatalogIndex::from_indices(&indices_to_use);
             CatalogIndex::new(
                 self.at_observation_epoch(full.stars_near(result.wcs.center, cone_radius)),
@@ -1144,20 +909,6 @@ impl PlateSolver {
             star.position = star.position_at_epoch(epoch);
         }
         stars
-    }
-
-    /// Get statistics about the index set.
-    #[must_use]
-    pub fn index_stats(&self) -> QueryStats {
-        let total_stats = self.index_set.total_stats();
-
-        QueryStats {
-            num_image_quads: 0,
-            num_catalog_quads_checked: total_stats.num_quads,
-            num_indices_searched: self.index_set.len(),
-            num_indices_skipped: 0,
-            num_hypotheses: 0,
-        }
     }
 }
 

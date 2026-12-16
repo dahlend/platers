@@ -1,5 +1,5 @@
-//! Generate a synthetic detected-star field over the committed fixture catalog,
-//! for the readme quickstart -- a working solve with no multi-GB dataset.
+//! Generate a synthetic detected-star field over the committed fixture catalog
+//! -- a working solve with no multi-GB dataset.
 //!
 //! Writes a JSON star list (default `demo_stars.json`) whose true pose is known,
 //! then prints the `platers-cli` command that solves it and the ground truth to
@@ -47,7 +47,11 @@ fn main() -> PlatersResult<()> {
         truth.wcs.scale_arcsec_per_pixel(),
         truth.wcs.rotation_deg()
     );
-    println!("\nSolve it with:\n");
+    println!("\nBuild an index over the fixture catalog, then solve:\n");
+    println!(
+        "  cargo run --release -p platers-cli -- build-index \\\n      \
+         --catalog platers-tests/fixtures/fixture_catalog.parquet --output demo_index\n"
+    );
     println!(
         "  cargo run --release -p platers-cli -- solve \\\n      --input {out} --index-dir demo_index \\\n      --width {} --height {} --scale {:.2}",
         config.image_width,

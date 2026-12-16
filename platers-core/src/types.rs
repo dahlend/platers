@@ -231,17 +231,6 @@ impl DetectedStar {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
-
-    /// Convert an array of 4 detected stars to pixel coordinates.
-    #[must_use]
-    pub fn array_to_pixel_coords(stars: &[Self; 4]) -> [PixelCoord; 4] {
-        [
-            stars[0].into(),
-            stars[1].into(),
-            stars[2].into(),
-            stars[3].into(),
-        ]
-    }
 }
 
 /// A field of detected stars together with the image dimensions.
@@ -268,13 +257,6 @@ impl DetectedField {
             width,
             height,
         }
-    }
-
-    /// Length of the image diagonal in pixels.
-    #[must_use]
-    pub fn diagonal_px(&self) -> f64 {
-        // Computed in f64 so absurd dimensions cannot overflow the integer square.
-        (self.width as f64).hypot(self.height as f64)
     }
 }
 

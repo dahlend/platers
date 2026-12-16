@@ -22,26 +22,15 @@ const BUCKET: usize = 32;
 /// 3D unit-vector KD-tree: key = unit vector, value = index into `stars`.
 type Tree = KdTree<f64, u64, 3, BUCKET, u32>;
 
-/// Use the `Flat` forest only when the number of sub-indices
-/// is at most this. A forest query fans out over *every* sub-tree (`nearest` takes
-/// the global min), so cost grows with the index count; past this point, building
-/// one merged in-memory tree and amortizing it over many queries is cheaper. Few
-/// large all-sky indices (merged blind, or a hinted solve touching a handful of
-/// tiles) stay under it and skip the build; a blind sweep over a 128-tile batch
-/// exceeds it and uses one built tree.
-const FLAT_FOREST_MAX_INDICES: usize = 16;
-
 /// A star catalog with a spatial index for cone and nearest-neighbor queries.
 ///
 /// Two backings with the same query surface:
 /// - `Kiddo`: an in-memory KD-tree built from an owned star list (used for the
-///   locally-bounded catalog around a hint, and for a many-tile batch where a
-///   single built tree beats fanning out over many small ones).
+///   stars around a solved field, and for a dense external catalog).
 /// - `Flat`: a *forest* of the pre-built, mmap'd star trees of the loaded indices
-///   (`FlatCodeIndex`). No spatial tree is built at solve time -- the key win for
-///   blind solving against merged all-sky indices, where building a kiddo tree
-///   over millions of stars per solve dominated. A query fans out over the forest:
-///   `nearest` takes the global minimum, `stars_near` the union.
+///   (`FlatCodeIndex`). No spatial tree is built at solve time, however many
+///   stars the all-sky files hold. A query fans out over the forest: `nearest`
+///   takes the global minimum, `stars_near` the union.
 #[derive(Debug)]
 pub struct CatalogIndex(Inner);
 
@@ -73,29 +62,12 @@ impl CatalogIndex {
         Self(Inner::Kiddo { stars, tree })
     }
 
-    /// Build an index from several loaded sub-indices.
-    ///
-    /// With at most `FLAT_FOREST_MAX_INDICES` indices, this borrows their
-    /// pre-built star trees into a flat forest -- no tree
-    /// construction at all, which is what makes blind solving against merged
-    /// all-sky indices fast. Past that (a many-tile batch, where fan-out would cost
-    /// more than a build) it concatenates the materialized catalogs and builds one
-    /// in-memory tree (duplicates across scales are harmless coincident points).
+    /// An index over the stars of several loaded index files. It borrows
+    /// their pre-built star trees, so nothing is constructed here.
     #[must_use]
     pub fn from_indices(indices: &[&LoadedIndex]) -> Self {
-        if !indices.is_empty() && indices.len() <= FLAT_FOREST_MAX_INDICES {
-            let flats = indices
-                .iter()
-                .map(|i| Arc::clone(i.flat()))
-                .collect::<Vec<_>>();
-            return Self(Inner::Flat { indices: flats });
-        }
-        let total: usize = indices.iter().map(|i| i.num_stars()).sum();
-        let mut stars = Vec::with_capacity(total);
-        for index in indices {
-            stars.extend(index.catalog());
-        }
-        Self::new(stars)
+        let flats = indices.iter().map(|i| Arc::clone(i.flat())).collect();
+        Self(Inner::Flat { indices: flats })
     }
 
     /// All catalog stars within `radius_deg` of `center` (great-circle).
@@ -213,6 +185,6 @@ mod tests {
         let cat = CatalogIndex::new(Vec::new());
         assert!(cat.is_empty());
         assert!(cat.nearest(SkyCoord::new(0.0, 0.0)).is_none());
-        assert!(cat.stars_near(SkyCoord::new(0.0, 0.0), 1.0).is_empty());
+        assert_eq!(cat.stars_near(SkyCoord::new(0.0, 0.0), 1.0), []);
     }
 }

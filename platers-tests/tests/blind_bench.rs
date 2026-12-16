@@ -1,7 +1,7 @@
-//! Blind-solve benchmark over a Tycho-2 index with no position hint, timing the
-//! per-tile `.qidx` directory against the merged all-sky `.qidx` directory on the
-//! *same* synthetic field. Ignored by default -- it needs the on-disk indexes
-//! under `data/` and takes tens of seconds.
+//! Solve benchmarks and diagnostics over the full on-disk index: hinted,
+//! position-blind, and with no scale hint. Ignored by default -- they need the
+//! catalog and index on disk (see `platers_tests::test_utils::dataset`) and take
+//! tens of seconds.
 //!
 //! Run: `cargo test --release -p platers-tests --test blind_bench -- --ignored --nocapture`
 
@@ -13,7 +13,12 @@ use platers_core::{
     load_catalog_parquet, types::DetectedStar, DetectedField, PlateSolver, QueryConfig, ScaleRange,
     VerificationConfig,
 };
-use platers_tests::test_utils::{generate_test_case, validate_solution, TestCaseConfig};
+use platers_tests::test_utils::{dataset, generate_test_case, validate_solution, TestCaseConfig};
+
+/// Open every index file in `dir` (memory-mapped, so this is cheap to repeat).
+fn load_index(dir: &Path) -> IndexSet {
+    IndexSet::load_from_directory(dir).expect("load index")
+}
 
 fn lenient_verification() -> VerificationConfig {
     VerificationConfig {
@@ -27,21 +32,15 @@ fn lenient_verification() -> VerificationConfig {
     }
 }
 
-/// Diagnostic: isolate whether the merged-index blind failure is candidate
-/// flooding (exhausting the hypothesis budget before the true match is tested)
-/// vs. a verification/locality problem. A HINTED solve at the true centre applies
-/// the position pre-filter + local catalog bound; if it solves, the field IS in
-/// the merged index and verifiable, so the blind failure is flooding.
+/// Diagnostic: a position-blind coarse solve against a single tier (`n04`),
+/// with info logging on, so the log shows the quads matched, hypotheses
+/// tested, and best log-odds for that tier alone.
 #[test]
-#[ignore = "needs on-disk hybrid index; diagnostic"]
-fn diag_merged_hinted_vs_blind() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let merged_dir = root.join("data/index");
-    if !catalog_path.exists() || !merged_dir.exists() {
-        eprintln!("SKIP: merged index or catalog not present");
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
+fn diag_single_tier_blind() {
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let catalog = load_catalog_parquet(&catalog_path).expect("load catalog");
     let scale = 2.0;
     let config = TestCaseConfig::new()
@@ -74,22 +73,14 @@ fn diag_merged_hinted_vs_blind() {
         .with_test_writer()
         .try_init();
 
-    // Drive solve_coarse DIRECTLY on the single matching merged file (the scout's
-    // inner call), in-memory, no position hint -- isolating merged matching+verify
-    // from the blind batch machinery so the info logs show num quads matched,
-    // hypotheses tested, and best log-odds.
-    let merged_file = std::fs::read_dir(&merged_dir)
+    let tier_file = std::fs::read_dir(&index_dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .find(|p| p.to_string_lossy().contains("_n04."))
-        .expect("n04 merged file");
-    println!("Driving solve_coarse on {}", merged_file.display());
-    let idx = LoadedIndex::open(&merged_file).expect("open merged");
-    println!(
-        "merged n04: {} stars, {} quads",
-        idx.num_stars(),
-        idx.num_quads()
-    );
+        .expect("n04 file");
+    println!("Driving solve_coarse on {}", tier_file.display());
+    let idx = LoadedIndex::open(&tier_file).expect("open tier");
+    println!("n04: {} stars, {} quads", idx.num_stars(), idx.num_quads());
     let mut set = IndexSet::new();
     set.add(idx);
     let solver = PlateSolver::new(set, base());
@@ -112,22 +103,18 @@ fn diag_merged_hinted_vs_blind() {
     }
 }
 
-/// Benchmark the common case: a *tiled* index with a rough position + scale hint
-/// (the normal "I roughly know where this points" plate-solve). Times the coarse
-/// solve and the full solve (coarse + refinement) across sky positions, including
-/// the lazy per-solve tile load.
+/// Benchmark the common case: a rough position + scale hint (the normal "I
+/// roughly know where this points" plate-solve). Times the coarse solve and the
+/// full solve (coarse + refinement) across sky positions, including opening the
+/// index.
 #[test]
-#[ignore = "needs on-disk hybrid index; benchmark"]
-fn bench_tiled_hinted() {
+#[ignore = "needs the on-disk catalog and index; benchmark"]
+fn bench_hinted() {
     use platers_core::{query::PositionHint, CatalogIndex, SkyCoord};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let tiled_dir = root.join("data/index");
-    if !catalog_path.exists() || !tiled_dir.exists() {
-        eprintln!("SKIP: tiled index or catalog not present");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let cat_index = CatalogIndex::new(load_catalog_parquet(&catalog_path).expect("load"));
     let scale = 2.0;
     let (img_w, img_h) = (2048_usize, 1489_usize);
@@ -144,7 +131,7 @@ fn bench_tiled_hinted() {
         (330.0, -75.0),
     ];
 
-    println!("\n-- tiled hinted solve (scale + 1 deg position hint) --");
+    println!("\n-- hinted solve (scale + 1 deg position hint) --");
     println!("  pos          | coarse | full(+refine) | pos_err");
     let (mut coarse_times, mut full_times) = (Vec::new(), Vec::new());
     for (i, &(ra, dec)) in positions.iter().enumerate() {
@@ -176,13 +163,17 @@ fn bench_tiled_hinted() {
         };
         let field = DetectedField::new(stars, img_w, img_h);
         let t0 = Instant::now();
-        let coarse =
-            PlateSolver::from_tile_directory(tiled_dir.clone(), qc.clone(), lenient_verification())
-                .solve_coarse(&field);
+        let coarse = PlateSolver::with_verification(
+            load_index(&index_dir),
+            qc.clone(),
+            lenient_verification(),
+        )
+        .solve_coarse(&field);
         let coarse_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
-        let full = PlateSolver::from_tile_directory(tiled_dir.clone(), qc, lenient_verification())
-            .solve(&field);
+        let full =
+            PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification())
+                .solve(&field);
         let full_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let err = full.as_ref().map_or(f64::NAN, |r| {
             validate_solution(&r.wcs, &gt).position_error_arcsec
@@ -207,23 +198,18 @@ fn bench_tiled_hinted() {
     );
 }
 
-/// Does blind solving work with **no scale hint**? Runs `solve_blind` on the merged
-/// all-sky index both with and without a scale hint (and never a position hint) and
-/// reports solved/time/accuracy/recovered-scale. Without a scale hint, every scale
-/// tier is scanned and the scout uses global quad generation with a wide scale
-/// acceptance window.
+/// Does blind solving work with **no scale hint**? Solves with and without a
+/// scale hint (and never a position hint) and reports solved/time/accuracy/
+/// recovered scale. Without a scale hint every tier is searched, with image
+/// quads drawn from all combinations of the brightest stars.
 #[test]
-#[ignore = "needs on-disk hybrid index; diagnostic"]
+#[ignore = "needs the on-disk catalog and index; diagnostic"]
 fn diag_blind_no_scale() {
     use platers_core::{query::PositionHint, CatalogIndex, ScaleRange, SkyCoord};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let merged_dir = root.join("data/index");
-    if !catalog_path.exists() || !merged_dir.exists() {
-        eprintln!("SKIP: merged index or catalog not present");
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
     let cat_index = CatalogIndex::new(load_catalog_parquet(&catalog_path).expect("load"));
     let scale = 2.0;
     let (img_w, img_h) = (2048_usize, 1489_usize);
@@ -265,9 +251,9 @@ fn diag_blind_no_scale() {
             position_hint: None::<PositionHint>,
         };
         let solver =
-            PlateSolver::from_tile_directory(merged_dir.clone(), qc, lenient_verification());
+            PlateSolver::with_verification(load_index(&index_dir), qc, lenient_verification());
         let t0 = Instant::now();
-        match solver.solve_blind(&field) {
+        match solver.solve(&field) {
             Ok(res) => {
                 let v = validate_solution(&res.wcs, &gt);
                 println!(
@@ -286,22 +272,17 @@ fn diag_blind_no_scale() {
 }
 
 #[test]
-#[ignore = "needs on-disk Tycho-2 index; long-running benchmark"]
-fn bench_blind_bin_vs_qidx() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let catalog_path = root.join("data/catalog.parquet");
-    let qidx_dir = root.join("data/index");
-    let merged_dir = root.join("data/index");
-    if !catalog_path.exists() {
-        eprintln!("SKIP: {} not present", catalog_path.display());
+#[ignore = "needs the on-disk catalog and index; long-running benchmark"]
+fn bench_blind_and_full_sweep() {
+    let Some((catalog_path, index_dir)) = dataset() else {
         return;
-    }
+    };
 
     let catalog = load_catalog_parquet(&catalog_path).expect("load catalog");
     println!("Catalog: {} stars", catalog.len());
 
     // A ~2 arcsec/px, 2048x1489 field in dense Cygnus -- many detections -> many
-    // image quads, which is the workload that stresses per-tile quad matching.
+    // image quads, which is the workload that stresses quad matching.
     let scale = 2.0;
     let config = TestCaseConfig::new()
         .center(305.0, 40.0)
@@ -329,35 +310,26 @@ fn bench_blind_bin_vs_qidx() {
     };
 
     let field = DetectedField::new(stars.clone(), config.image_width, config.image_height);
-    for (label, dir) in [
-        (".qidx tiles", &qidx_dir),
-        (".qidx merged/scale", &merged_dir),
-    ] {
-        if !dir.exists() {
-            eprintln!("SKIP {label}: {} not present", dir.display());
-            continue;
+    let solver =
+        PlateSolver::with_verification(load_index(&index_dir), qc(), lenient_verification());
+    let t0 = Instant::now();
+    let result = solver.solve(&field);
+    let dt = t0.elapsed();
+    match result {
+        Ok(r) => {
+            let v = validate_solution(&r.wcs, &gt);
+            println!(
+                "solved in {:6.1}s  pos_err={:.3}\"  scale_err={:.2}%",
+                dt.as_secs_f64(),
+                v.position_error_arcsec,
+                v.scale_error_percent
+            );
         }
-        let solver = PlateSolver::from_tile_directory(dir.clone(), qc(), lenient_verification());
-        let t0 = Instant::now();
-        let result = solver.solve_blind(&field);
-        let dt = t0.elapsed();
-        match result {
-            Ok(r) => {
-                let v = validate_solution(&r.wcs, &gt);
-                println!(
-                    "{label:18} solved in {:6.1}s  pos_err={:.3}\"  scale_err={:.2}%",
-                    dt.as_secs_f64(),
-                    v.position_error_arcsec,
-                    v.scale_error_percent
-                );
-            }
-            Err(e) => println!("{label:18} FAILED in {:6.1}s: {e}", dt.as_secs_f64()),
-        }
+        Err(e) => println!("FAILED in {:6.1}s: {e}", dt.as_secs_f64()),
     }
 
-    // Worst case: random detections that match nothing, so blind sweeps EVERY
-    // matching tile (no early exit). This is where the per-tile load+match cost --
-    // the thing `.qidx` changes -- actually shows. Same field count/scale.
+    // Worst case: random detections that match nothing, so the search runs
+    // to its budget with no early exit. Same field count/scale.
     println!("\n-- full-sweep (random detections, matches nothing) --");
     let noise: Vec<DetectedStar> = {
         // Deterministic xorshift; no rand dep.
@@ -377,24 +349,15 @@ fn bench_blind_bin_vs_qidx() {
             .collect()
     };
     let noise_field = DetectedField::new(noise, config.image_width, config.image_height);
-    for (label, dir) in [
-        (".qidx tiles", &qidx_dir),
-        (".qidx merged/scale", &merged_dir),
-    ] {
-        if !dir.exists() {
-            continue;
+    let t0 = Instant::now();
+    let r = solver.solve(&noise_field);
+    println!(
+        "full sweep in {:6.1}s ({})",
+        t0.elapsed().as_secs_f64(),
+        if r.is_ok() {
+            "spurious solve!"
+        } else {
+            "no match (expected)"
         }
-        let solver = PlateSolver::from_tile_directory(dir.clone(), qc(), lenient_verification());
-        let t0 = Instant::now();
-        let r = solver.solve_blind(&noise_field);
-        println!(
-            "{label:18} swept all tiles in {:6.1}s ({})",
-            t0.elapsed().as_secs_f64(),
-            if r.is_ok() {
-                "spurious solve!"
-            } else {
-                "no match (expected)"
-            }
-        );
-    }
+    );
 }

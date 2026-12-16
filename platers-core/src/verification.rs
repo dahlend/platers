@@ -103,12 +103,6 @@ pub struct VerificationResult {
 }
 
 impl VerificationResult {
-    /// Get the probability ratio P(correct) / P(wrong).
-    #[must_use]
-    pub fn probability_ratio(&self) -> f64 {
-        self.log_odds.exp()
-    }
-
     /// Get match rate (fraction of stars that matched).
     #[must_use]
     pub fn match_rate(&self) -> f64 {
@@ -122,16 +116,6 @@ impl VerificationResult {
             return f64::INFINITY;
         }
         self.match_distances.iter().sum::<f64>() / self.match_distances.len() as f64
-    }
-
-    /// Get RMS match distance in arcseconds.
-    #[must_use]
-    pub fn rms_match_distance(&self) -> f64 {
-        if self.match_distances.is_empty() {
-            return f64::INFINITY;
-        }
-        let sum_sq: f64 = self.match_distances.iter().map(|d| d * d).sum();
-        (sum_sq / self.match_distances.len() as f64).sqrt()
     }
 }
 
@@ -165,6 +149,25 @@ impl Verifier {
         detected_stars: &[DetectedStar],
         catalog: &CatalogIndex,
     ) -> VerificationResult {
+        self.verify_excluding(wcs, detected_stars, catalog, &[])
+    }
+
+    /// [`verify`](Self::verify) for a hypothesis fitted from some of the
+    /// detections themselves: the detections at the `fitted` pixel positions
+    /// add nothing to the log-odds.
+    ///
+    /// A WCS fitted from a quad match lands the quad's own four stars on their
+    /// catalog stars whether or not the match is real, so they are not evidence
+    /// for it. Counting them lets a chance match pass on those four alone in a
+    /// field with few other stars. They are still recorded as matches.
+    #[must_use]
+    pub fn verify_excluding(
+        &self,
+        wcs: &WcsHypothesis,
+        detected_stars: &[DetectedStar],
+        catalog: &CatalogIndex,
+        fitted: &[PixelCoord],
+    ) -> VerificationResult {
         let num_stars_to_check = detected_stars.len().min(self.config.max_stars_to_verify);
 
         // Build the projector once (parsing the fitsy WCS is expensive). An
@@ -189,12 +192,17 @@ impl Verifier {
 
         let mut total_log_odds = 0.0;
         let mut num_matches = 0;
+        let mut num_scored = 0_usize;
         let mut matched_stars = Vec::new();
         let mut matched_detections = Vec::new();
         let mut match_distances = Vec::new();
 
-        for (i, detection) in detected_stars.iter().take(num_stars_to_check).enumerate() {
+        for detection in detected_stars.iter().take(num_stars_to_check) {
             let pixel_pos = PixelCoord::new(detection.x, detection.y);
+            #[allow(clippy::float_cmp, reason = "the same detection, copied")]
+            let is_fitted = fitted
+                .iter()
+                .any(|p| p.x == detection.x && p.y == detection.y);
             let Ok(sky_pos) = projector.pixel_to_sky(pixel_pos) else {
                 continue; // Skip stars that fail projection
             };
@@ -222,11 +230,15 @@ impl Verifier {
                 None => distractor_log_odds,
             };
 
+            if is_fitted {
+                continue;
+            }
             total_log_odds += fg_log_odds;
+            num_scored += 1;
 
             // Early exits, but only once enough stars have been scored to be
             // meaningful.
-            if i + 1 >= 2 * self.config.min_matches {
+            if num_scored >= 2 * self.config.min_matches {
                 if total_log_odds >= self.config.early_accept_log_odds {
                     break;
                 }
@@ -263,41 +275,6 @@ impl Verifier {
             matched_detections: Vec::new(),
             match_distances: Vec::new(),
         }
-    }
-
-    /// Verify multiple hypotheses and return them sorted by log-odds (best first).
-    #[must_use]
-    pub fn verify_and_rank(
-        &self,
-        hypotheses: &[WcsHypothesis],
-        detected_stars: &[DetectedStar],
-        catalog: &CatalogIndex,
-    ) -> Vec<VerificationResult> {
-        let mut results: Vec<VerificationResult> = hypotheses
-            .iter()
-            .map(|wcs| self.verify(wcs, detected_stars, catalog))
-            .collect();
-
-        // Sort by log-odds (descending)
-        results.sort_by(|a, b| {
-            b.log_odds
-                .partial_cmp(&a.log_odds)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        results
-    }
-
-    /// Find the best verified hypothesis, or None if none pass threshold.
-    #[must_use]
-    pub fn find_best(
-        &self,
-        hypotheses: &[WcsHypothesis],
-        detected_stars: &[DetectedStar],
-        catalog: &CatalogIndex,
-    ) -> Option<VerificationResult> {
-        let results = self.verify_and_rank(hypotheses, detected_stars, catalog);
-        results.into_iter().find(|r| r.passes_threshold)
     }
 }
 
@@ -383,6 +360,45 @@ mod tests {
         assert!(lo_wrong < 0.0, "wrong field should be negative: {lo_wrong}");
     }
 
+    /// A quad match fits its own four stars whether or not it is real, so a
+    /// field where nothing else matches must not pass on those four alone.
+    #[test]
+    fn fitted_stars_are_not_evidence() {
+        let verifier = Verifier::default();
+        let wcs = WcsHypothesis::new(SkyCoord::new(180.0, 45.0), 1.0, 0.0, 1024, 1024);
+        let projector = wcs.projector().unwrap();
+        let detections: Vec<DetectedStar> = (0..10_i32)
+            .map(|i| {
+                let f = f64::from(i);
+                DetectedStar::new(100.0 + f * 80.0, 200.0 + f * 60.0, 1000.0 - f)
+            })
+            .collect();
+        let pixels: Vec<PixelCoord> = detections
+            .iter()
+            .map(|d| PixelCoord::new(d.x, d.y))
+            .collect();
+        let star_at = |p: &PixelCoord| {
+            let sky = projector.pixel_to_sky(*p).unwrap();
+            Star::with_id(sky.ra, sky.dec, 10.0, 0)
+        };
+        let quad = &pixels[..4];
+
+        // Only the quad's four stars have catalog counterparts.
+        let chance = CatalogIndex::new(quad.iter().map(star_at).collect());
+        let counted = verifier.verify(&wcs, &detections, &chance);
+        assert!(counted.passes_threshold, "the old rule accepts this");
+        let excluded = verifier.verify_excluding(&wcs, &detections, &chance, quad);
+        assert!(!excluded.passes_threshold);
+        assert_eq!(excluded.num_matches, 4, "still recorded as matches");
+        assert!(excluded.log_odds < 0.0);
+
+        // Every star has a counterpart: the other six carry it.
+        let real = CatalogIndex::new(pixels.iter().map(star_at).collect());
+        let excluded = verifier.verify_excluding(&wcs, &detections, &real, quad);
+        assert!(excluded.passes_threshold);
+        assert_eq!(excluded.num_matches, 10);
+    }
+
     #[test]
     fn test_verification_result_methods() {
         let wcs = WcsHypothesis::new(SkyCoord::new(180.0, 45.0), 1.0, 0.0, 1024, 1024);
@@ -399,43 +415,8 @@ mod tests {
         };
 
         assert_eq!(result.match_rate(), 0.8);
-        assert!(result.probability_ratio() > 1e6); // exp(15) ~ 3 million
 
         let mean_dist = result.mean_match_distance();
         assert!((mean_dist - 0.45).abs() < 0.01);
-
-        let rms_dist = result.rms_match_distance();
-        assert!(rms_dist > mean_dist); // RMS > mean for non-zero spread
-    }
-
-    #[test]
-    fn test_verify_and_rank() {
-        let verifier = Verifier::default();
-
-        // Create simple test data
-        let detections = vec![
-            DetectedStar::new(100.0, 100.0, 1000.0),
-            DetectedStar::new(200.0, 100.0, 900.0),
-        ];
-
-        let catalog = CatalogIndex::new(vec![Star {
-            position: SkyCoord::new(180.0, 45.0),
-            magnitude: 10.0,
-            id: Some(1),
-            proper_motion: None,
-        }]);
-
-        let hypotheses = vec![
-            WcsHypothesis::new(SkyCoord::new(180.0, 45.0), 1.0, 0.0, 1024, 1024),
-            WcsHypothesis::new(SkyCoord::new(181.0, 45.0), 1.0, 0.0, 1024, 1024),
-        ];
-
-        let results = verifier.verify_and_rank(&hypotheses, &detections, &catalog);
-
-        // Should return 2 results
-        assert_eq!(results.len(), 2);
-
-        // Should be sorted by log-odds (best first)
-        assert!(results[0].log_odds >= results[1].log_odds);
     }
 }

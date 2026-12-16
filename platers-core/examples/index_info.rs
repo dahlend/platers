@@ -20,11 +20,8 @@ fn main() -> PlatersResult<()> {
     println!("{} index tier(s) in {dir}", index.len());
     for idx in index.all_indices() {
         println!(
-            "  {}: scale {:.2}-{:.2} arcsec/px, quad diameter {:.1}-{:.1} arcmin, \
-             {} quads, {} stars",
+            "  {}: quad diameter {:.1}-{:.1} arcmin, {} quads, {} stars",
             idx.path.display(),
-            idx.scale_range.0,
-            idx.scale_range.1,
             idx.diameter_range.0 * 60.0,
             idx.diameter_range.1 * 60.0,
             idx.num_quads(),

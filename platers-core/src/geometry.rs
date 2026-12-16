@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// The quad consists of four stars where:
 /// - Stars A and B are the most widely separated pair (defining the quad diameter)
-/// - Stars C and D lie within the circle having AB as diameter
+/// - Stars C and D are no farther from A or B than those are from each other
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quad<T> {
     /// The four stars forming the quad (ordered: A, B, C, D)
@@ -31,8 +31,9 @@ impl<T: Copy> Quad<T> {
 /// A 4D geometric hash code for a quad.
 ///
 /// The hash code is invariant to translation, rotation, and scaling.
-/// It represents the normalized positions of stars C and D in a coordinate
-/// system where A is at the origin and B is at (1, 1).
+/// It represents the positions of stars C and D in a frame fixed by the
+/// widest pair A-B: x runs from 0 at A to 1 at B, and y is the offset from the
+/// AB line, scaled and centered so that it also lies in [0, 1].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HashCode {
     /// Hash code components: (`x_c`, `y_c`, `x_d`, `y_d`)
@@ -83,9 +84,10 @@ impl HashCode {
 ///
 /// The hash code is computed by:
 /// 1. Finding the most widely separated pair (A, B)
-/// 2. Defining a local coordinate system with A at origin, B at (1, 1)
-/// 3. Transforming the other two stars (C, D) to this coordinate system
-/// 4. Applying symmetry breaking to ensure uniqueness
+/// 2. Defining a local frame along A-B
+/// 3. Transforming the other two stars (C, D) to this frame
+/// 4. Choosing which end is A and which star is C by geometry, so the code
+///    does not depend on the order of `stars`
 ///
 /// # Errors
 /// [`Error::Geometry`] if the stars are too close together
@@ -107,40 +109,46 @@ pub fn compute_hash_code_pixels(stars: &[PixelCoord; 4]) -> PlatersResult<HashCo
 pub fn compute_hash_code_pixels_with_permutation(
     stars: &[PixelCoord; 4],
 ) -> PlatersResult<(HashCode, [usize; 4])> {
-    // Find the most widely separated pair
-    let (a_idx, b_idx) = find_max_separation_pair_pixels(stars)?;
+    // The most widely separated pair is A-B; the other two are C and D.
+    let (mut a_idx, mut b_idx, mut max_dist) = (0, 1, 0.0);
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let dist = stars[i].distance(&stars[j]);
+            if dist > max_dist {
+                (a_idx, b_idx, max_dist) = (i, j, dist);
+            }
+        }
+    }
+    if max_dist < 1e-6 {
+        return Err(Error::Geometry(
+            "All stars are too close together".to_string(),
+        ));
+    }
+    let mut rest = (0..4).filter(|&i| i != a_idx && i != b_idx);
+    let (mut c_idx, mut d_idx) = (rest.next().unwrap_or(0), rest.next().unwrap_or(0));
 
-    let a = &stars[a_idx];
-    let b = &stars[b_idx];
-
-    // Get the other two stars
-    let (c_idx_temp, d_idx_temp) = get_remaining_indices(a_idx, b_idx);
-    let c = &stars[c_idx_temp];
-    let d = &stars[d_idx_temp];
-
-    // Compute hash code and check if C/D need swapping for canonical order
-    let (hash_code, c_d_swapped) = compute_hash_from_points_with_swap(a, b, c, d)?;
-
-    // Build permutation array
-    let (c_idx, d_idx) = if c_d_swapped {
-        (d_idx_temp, c_idx_temp)
-    } else {
-        (c_idx_temp, d_idx_temp)
-    };
-
-    let permutation = [a_idx, b_idx, c_idx, d_idx];
-    Ok((hash_code, permutation))
+    // Compute the hash code and which swaps put the quad in canonical order.
+    let (hash_code, a_b_swapped, c_d_swapped) = compute_hash_from_points_with_swap(
+        &stars[a_idx],
+        &stars[b_idx],
+        &stars[c_idx],
+        &stars[d_idx],
+    )?;
+    if a_b_swapped {
+        std::mem::swap(&mut a_idx, &mut b_idx);
+    }
+    if c_d_swapped {
+        std::mem::swap(&mut c_idx, &mut d_idx);
+    }
+    Ok((hash_code, [a_idx, b_idx, c_idx, d_idx]))
 }
 
 /// Compute hash code for sky coordinates (RA/Dec).
 ///
-/// For small fields, we can use gnomonic (tangent plane) projection
-/// to approximate the spherical geometry as flat.
-///
-/// CRITICAL: To ensure hash codes match between sky and pixel coordinates,
-/// we must find the widest pair in PROJECTED space (Euclidean distance),
-/// not in angular distance. Otherwise, spherical distortion can cause
-/// different pairs to be selected, producing completely different hash codes.
+/// The stars are projected onto the plane tangent to the sphere at their
+/// centroid (a gnomonic projection, the same one a camera makes), and the code
+/// is computed there. The widest pair is found in the projected plane too, so
+/// the sky side and the image side pick the same pair.
 ///
 /// # Errors
 /// [`Error::Geometry`] if the stars are too close together.
@@ -156,86 +164,30 @@ pub fn compute_hash_code_sky(stars: &[SkyCoord; 4]) -> PlatersResult<HashCode> {
 pub fn compute_hash_code_sky_with_permutation(
     stars: &[SkyCoord; 4],
 ) -> PlatersResult<(HashCode, [usize; 4])> {
-    // Project to tangent plane around stars[0]
-    let p0 = &stars[0];
-    let projected = [
-        gnomonic_project(p0, &stars[0]),
-        gnomonic_project(p0, &stars[1]),
-        gnomonic_project(p0, &stars[2]),
-        gnomonic_project(p0, &stars[3]),
-    ];
-
-    // Find widest pair in projected space
-    let (a_idx, b_idx) = find_max_separation_pair_pixels(&projected)?;
-
-    let a = &projected[a_idx];
-    let b = &projected[b_idx];
-
-    // Get the other two stars
-    let (c_idx_temp, d_idx_temp) = get_remaining_indices(a_idx, b_idx);
-    let c = &projected[c_idx_temp];
-    let d = &projected[d_idx_temp];
-
-    // Compute hash code and check if C/D need swapping
-    let (hash_code, c_d_swapped) = compute_hash_from_points_with_swap(a, b, c, d)?;
-
-    // Build permutation array
-    let (c_idx, d_idx) = if c_d_swapped {
-        (d_idx_temp, c_idx_temp)
-    } else {
-        (c_idx_temp, d_idx_temp)
-    };
-
-    let permutation = [a_idx, b_idx, c_idx, d_idx];
-    Ok((hash_code, permutation))
+    compute_hash_code_pixels_with_permutation(&project_to_tangent_plane(stars)?)
 }
 
-/// Find the most widely separated pair of pixels.
-fn find_max_separation_pair_pixels(stars: &[PixelCoord; 4]) -> PlatersResult<(usize, usize)> {
-    let mut max_dist = 0.0;
-    let mut max_pair = (0, 1);
-
-    for i in 0..4 {
-        for j in (i + 1)..4 {
-            let dist = stars[i].distance(&stars[j]);
-            if dist > max_dist {
-                max_dist = dist;
-                max_pair = (i, j);
-            }
-        }
-    }
-
-    // Check for degenerate case
-    if max_dist < 1e-6 {
-        return Err(Error::Geometry(
-            "All stars are too close together".to_string(),
-        ));
-    }
-
-    Ok(max_pair)
-}
-
-/// The two indices in `0..4` that are neither `a_idx` nor `b_idx`.
+/// Compute the hash code of a quad whose widest pair is `a`-`b`.
 ///
-/// Computed as the set complement rather than matched, so it never panics on
-/// unexpected input. `a_idx`/`b_idx` are always the distinct widest-separation
-/// pair from [`find_max_separation_pair_pixels`], which leaves exactly two; the
-/// `0` fallbacks are unreachable under that contract.
-fn get_remaining_indices(a_idx: usize, b_idx: usize) -> (usize, usize) {
-    let mut rest = (0..4).filter(|&i| i != a_idx && i != b_idx);
-    (rest.next().unwrap_or(0), rest.next().unwrap_or(0))
-}
-
-/// Compute hash code and return whether C and D were swapped.
+/// The code must not depend on the order the four stars were listed in, because
+/// a catalog and an image rank the same stars differently. Two choices are
+/// free: which end of the widest pair is A, and which of the other two stars is
+/// C. Both are settled by geometry alone:
 ///
-/// Returns (`hash_code`, `c_d_swapped`) where `c_d_swapped` indicates if C and D
-/// were swapped during symmetry breaking to create the canonical ordering.
+/// 1. A is the end that makes `x_c + x_d <= 1`. Taking the other end turns
+///    the frame by 180 degrees, which maps every component `v` to `1 - v`.
+/// 2. C is the star with the smaller x.
+///
+/// An exact tie in either rule is settled the same way on y.
+///
+/// Returns (`hash_code`, `a_b_swapped`, `c_d_swapped`): whether A/B and C/D
+/// were exchanged relative to the arguments.
 fn compute_hash_from_points_with_swap(
     a: &PixelCoord,
     b: &PixelCoord,
     c: &PixelCoord,
     d: &PixelCoord,
-) -> PlatersResult<(HashCode, bool)> {
+) -> PlatersResult<(HashCode, bool, bool)> {
     // Vector from A to B
     let ab_x = b.x - a.x;
     let ab_y = b.y - a.y;
@@ -249,36 +201,40 @@ fn compute_hash_from_points_with_swap(
         ));
     }
 
-    // Transform C and D to local coordinates
-    // In this system, A is at (0, 0) and B is at (1, 1)
     let (mut x_c, mut y_c) = transform_to_local(a, ab_x, ab_y, ab_mag, c);
     let (mut x_d, mut y_d) = transform_to_local(a, ab_x, ab_y, ab_mag, d);
 
-    // Apply symmetry breaking to ensure uniqueness
-    // Rule 1: x_c <= x_d
-    let mut c_d_swapped = false;
-    if x_c > x_d {
+    // Rule 1: x_c + x_d <= 1, else anchor the frame at the other end of AB.
+    let x_sum = x_c + x_d;
+    #[allow(clippy::float_cmp, reason = "an exact tie falls through to y")]
+    let a_b_swapped = x_sum > 1.0 || (x_sum == 1.0 && y_c + y_d > 1.0);
+    if a_b_swapped {
+        (x_c, y_c) = (1.0 - x_c, 1.0 - y_c);
+        (x_d, y_d) = (1.0 - x_d, 1.0 - y_d);
+    }
+
+    // Rule 2: x_c <= x_d.
+    #[allow(clippy::float_cmp, reason = "an exact tie falls through to y")]
+    let c_d_swapped = x_c > x_d || (x_c == x_d && y_c > y_d);
+    if c_d_swapped {
         std::mem::swap(&mut x_c, &mut x_d);
         std::mem::swap(&mut y_c, &mut y_d);
-        c_d_swapped = true;
     }
 
-    // Rule 2: x_c + x_d <= 1 (if not, flip both horizontally)
-    if x_c + x_d > 1.0 {
-        x_c = 1.0 - x_c;
-        x_d = 1.0 - x_d;
-    }
-
-    // Clamp to [0, 1] to handle numerical errors
-    let x_c = x_c.clamp(0.0, 1.0);
-    let y_c = y_c.clamp(0.0, 1.0);
-    let x_d = x_d.clamp(0.0, 1.0);
-    let y_d = y_d.clamp(0.0, 1.0);
-
-    Ok((HashCode::new_unchecked([x_c, y_c, x_d, y_d]), c_d_swapped))
+    // Every component already lies in [0, 1] (see `transform_to_local`); the
+    // clamp only absorbs rounding error.
+    let code = [x_c, y_c, x_d, y_d].map(|v| v.clamp(0.0, 1.0));
+    Ok((HashCode::new_unchecked(code), a_b_swapped, c_d_swapped))
 }
 
-/// Transform a point to local coordinates where A is at origin and B is at (1, 1).
+/// Transform a point to the quad's local frame: `x` runs along AB, 0 at A and 1
+/// at B; `y` is the signed offset from the AB line in units of `2 |AB|`,
+/// centered on 0.5.
+///
+/// C and D are no farther from A or B than those are from each other (AB is the
+/// widest pair), so `x` is in [0, 1] and the offset from the line is at most
+/// `sqrt(3)/2 |AB|`, which keeps `y` in [0.067, 0.933]. Nothing is clipped, so
+/// all four components of a code carry information.
 fn transform_to_local(
     a: &PixelCoord,
     ab_x: f64,
@@ -290,27 +246,12 @@ fn transform_to_local(
     let ap_x = point.x - a.x;
     let ap_y = point.y - a.y;
 
-    // Project onto AB direction (normalized)
-    let along = (ap_x * ab_x + ap_y * ab_y) / (ab_mag * ab_mag);
-
-    // Perpendicular component
-    let perp_x = ap_x - along * ab_x;
-    let perp_y = ap_y - along * ab_y;
-    let perp = (perp_x * perp_x + perp_y * perp_y).sqrt();
-
-    // Determine sign of perpendicular component
-    // Cross product to determine which side of AB the point is on
-    let cross = ab_x * ap_y - ab_y * ap_x;
-    let perp_signed = if cross >= 0.0 { perp } else { -perp };
-
-    // Normalize to (1, 1) coordinate system
-    // B is at distance ab_mag along AB, which maps to (1, 1)
-    let x = along;
-    let y = perp_signed / ab_mag;
-
-    // Transform to make B at (1, 1) instead of (1, 0)
-    // This is the astrometry.net convention
-    (x, x + y)
+    let ab_mag2 = ab_mag * ab_mag;
+    // Projection onto AB, and the signed offset from it (cross product: which
+    // side of AB the point is on).
+    let along = (ap_x * ab_x + ap_y * ab_y) / ab_mag2;
+    let across = (ab_x * ap_y - ab_y * ap_x) / ab_mag2;
+    (along, 0.5 + across / 2.0)
 }
 
 /// Squared chord length on the unit sphere for a given angular radius.
@@ -335,41 +276,179 @@ pub fn chord_sq_to_arcsec(chord_sq: f64) -> f64 {
     angle_rad.to_degrees() * 3600.0
 }
 
-/// Simple gnomonic projection for small fields.
-///
-/// Projects a point on the sphere to a tangent plane at the reference point.
-///
-/// CRITICAL: We negate the x-coordinate to match the pixel coordinate convention:
-///
-/// - In sky coordinates: RA increases eastward (counterclockwise when viewed from north pole)
-/// - In pixel coordinates: x increases rightward (which is westward on sky)
-///
-/// This ensures geometric hash codes match between pixel and sky quads.
-///
-/// We use a standard tangent plane projection with cos(dec) correction applied at
-/// the reference declination, matching how WCS transformations work.
-fn gnomonic_project(reference: &SkyCoord, point: &SkyCoord) -> PixelCoord {
-    // Standard tangent plane projection
-    // Apply cos(dec) at the REFERENCE declination for consistency
+/// Radians to arcseconds; the projected plane is in arcseconds.
+const ARCSEC_PER_RADIAN: f64 = 206_264.806_247_096_36;
 
-    let d_ra = point.ra - reference.ra;
-    let d_dec = point.dec - reference.dec;
+/// Gnomonic projection of four sky positions onto the plane tangent to the
+/// sphere at their centroid.
+///
+/// x is negated (it grows westward), so the plane has the handedness of an
+/// image with north up and east left, and sky and pixel codes agree. The
+/// tangent point depends only on the four positions, not their order, and the
+/// projection is done with unit vectors, so it is exact at the poles and
+/// across RA = 0.
+fn project_to_tangent_plane(stars: &[SkyCoord; 4]) -> PlatersResult<[PixelCoord; 4]> {
+    let vectors = stars.map(|s| s.to_unit_vector());
+    let mut r = [0.0_f64; 3];
+    for v in &vectors {
+        for k in 0..3 {
+            r[k] += v[k];
+        }
+    }
+    let norm = dot(&r, &r).sqrt();
+    if norm < 1e-9 {
+        return Err(Error::Geometry(
+            "Stars are spread over the whole sphere".to_string(),
+        ));
+    }
+    let r = r.map(|c| c / norm);
 
-    // Apply cos(dec) correction to RA at the reference declination
-    // Negate to match pixel coordinate convention (x increases westward)
-    let x = -d_ra * reference.dec.to_radians().cos();
-    let y = d_dec;
+    // East and north at the tangent point. At a pole east is undefined; any
+    // direction serves, since the code does not depend on rotation.
+    let mut east = [-r[1], r[0], 0.0];
+    let east_norm = dot(&east, &east).sqrt();
+    if east_norm < 1e-12 {
+        east = [0.0, 1.0, 0.0];
+    } else {
+        east = east.map(|c| c / east_norm);
+    }
+    let north = [
+        r[1] * east[2] - r[2] * east[1],
+        r[2] * east[0] - r[0] * east[2],
+        r[0] * east[1] - r[1] * east[0],
+    ];
 
-    // Scale to pixel-like units
-    // (1 degree ~ 3600 arcsec, so use a similar scale)
-    let scale = 3600.0;
+    let mut out = [PixelCoord::new(0.0, 0.0); 4];
+    for (slot, v) in out.iter_mut().zip(&vectors) {
+        let along_axis = dot(v, &r);
+        if along_axis <= 0.0 {
+            return Err(Error::Geometry(
+                "Stars are more than 90 degrees apart".to_string(),
+            ));
+        }
+        let scale = ARCSEC_PER_RADIAN / along_axis;
+        *slot = PixelCoord::new(-dot(v, &east) * scale, dot(v, &north) * scale);
+    }
+    Ok(out)
+}
 
-    PixelCoord::new(x * scale, y * scale)
+fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_code_ignores_star_order() {
+        // A catalog and an image list the same four stars in different
+        // orders; the code and the canonical star roles must not care.
+        let stars = [
+            PixelCoord::new(120.0, 80.0),
+            PixelCoord::new(910.0, 640.0),
+            PixelCoord::new(300.0, 520.0),
+            PixelCoord::new(700.0, 150.0),
+        ];
+        let (reference, ref_perm) = compute_hash_code_pixels_with_permutation(&stars).unwrap();
+        let mut orders = 0;
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    for d in 0..4 {
+                        let order = [a, b, c, d];
+                        let mut seen = order;
+                        seen.sort_unstable();
+                        if seen != [0, 1, 2, 3] {
+                            continue;
+                        }
+                        orders += 1;
+                        let shuffled = order.map(|i| stars[i]);
+                        let (hash, perm) =
+                            compute_hash_code_pixels_with_permutation(&shuffled).unwrap();
+                        assert!(hash.distance(&reference) < 1e-12, "order {order:?}");
+                        // The same physical star takes each role (A, B, C, D).
+                        assert_eq!(perm.map(|i| order[i]), ref_perm, "order {order:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(orders, 24);
+    }
+
+    #[test]
+    fn hash_code_ties_do_not_depend_on_star_order() {
+        // C and D level along AB (rule 2 tie), and C and D balanced about
+        // the middle of AB (rule 1 tie).
+        for stars in [
+            [(0.0, 0.0), (10.0, 0.0), (4.0, 2.0), (4.0, -3.0)],
+            [(0.0, 0.0), (16.0, 0.0), (4.0, 2.0), (12.0, 5.0)],
+        ] {
+            let stars = stars.map(|(x, y)| PixelCoord::new(x, y));
+            let (reference, ref_perm) = compute_hash_code_pixels_with_permutation(&stars).unwrap();
+            for order in [[1, 0, 2, 3], [0, 1, 3, 2], [3, 2, 1, 0], [2, 0, 3, 1]] {
+                let shuffled = order.map(|i| stars[i]);
+                let (hash, perm) = compute_hash_code_pixels_with_permutation(&shuffled).unwrap();
+                assert!(hash.distance(&reference) < 1e-12, "order {order:?}");
+                assert_eq!(perm.map(|i| order[i]), ref_perm, "order {order:?}");
+            }
+        }
+    }
+
+    /// Rotate a sky position about the y axis, then about the z axis (degrees).
+    fn rotated(p: SkyCoord, about_y: f64, about_z: f64) -> SkyCoord {
+        let v = p.to_unit_vector();
+        let (sin, cos) = about_y.to_radians().sin_cos();
+        let v = [cos * v[0] + sin * v[2], v[1], -sin * v[0] + cos * v[2]];
+        let (sin, cos) = about_z.to_radians().sin_cos();
+        SkyCoord::from_unit_vector([cos * v[0] - sin * v[1], sin * v[0] + cos * v[1], v[2]])
+    }
+
+    #[test]
+    fn sky_hash_is_the_same_everywhere_on_the_sphere() {
+        // A one-degree quad on the equator, then the same rigid figure moved
+        // to high declination, onto the pole, and across RA = 0.
+        let quad = [
+            SkyCoord::new(180.0, 0.0),
+            SkyCoord::new(181.0, 0.2),
+            SkyCoord::new(180.3, 0.6),
+            SkyCoord::new(180.7, -0.4),
+        ];
+        let (reference, ref_perm) = compute_hash_code_sky_with_permutation(&quad).unwrap();
+        for (about_y, about_z) in [(-60.0, 0.0), (-85.0, 40.0), (-90.2, 0.0), (0.0, 179.6)] {
+            let moved = quad.map(|p| rotated(p, about_y, about_z));
+            let (hash, perm) = compute_hash_code_sky_with_permutation(&moved).unwrap();
+            assert!(
+                hash.distance(&reference) < 1e-9,
+                "moved by ({about_y}, {about_z}): {:?} vs {:?}",
+                hash.components,
+                reference.components
+            );
+            assert_eq!(perm, ref_perm);
+            // And it does not depend on which star is listed first.
+            let order = [2, 3, 0, 1];
+            let (hash, perm) =
+                compute_hash_code_sky_with_permutation(&order.map(|i| moved[i])).unwrap();
+            assert!(hash.distance(&reference) < 1e-9);
+            assert_eq!(perm.map(|i| order[i]), ref_perm);
+        }
+    }
+
+    #[test]
+    fn hash_code_components_are_never_clipped() {
+        // A widely spread quad: every component must stay strictly
+        // inside (0, 1) so that it still distinguishes quads.
+        let stars = [
+            PixelCoord::new(0.0, 0.0),
+            PixelCoord::new(1000.0, 0.0),
+            PixelCoord::new(400.0, 800.0),
+            PixelCoord::new(450.0, -820.0),
+        ];
+        let hash = compute_hash_code_pixels(&stars).unwrap();
+        for c in hash.components {
+            assert!(c > 0.01 && c < 0.99, "{:?}", hash.components);
+        }
+    }
     use approx::assert_relative_eq;
 
     #[test]

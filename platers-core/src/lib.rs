@@ -29,18 +29,22 @@
 //!
 //! Complete runnable programs live in this crate's `examples/` directory
 //! (`cargo run --release -p platers-core --example solve_from_json`); building
-//! an index is covered by the workspace readme and the `platers-build` crate.
+//! an index is covered by the workspace readme and the [`build`] module.
 
+pub mod build;
 pub mod catalog;
 pub mod catalog_index;
 pub mod errors;
 pub mod flatindex;
 pub mod geometry;
+/// `HEALPix` pixelization. Copied from kete (`kete_stats/src/healpix.rs`,
+/// v3.3.0) with one test assertion reworded for this workspace's lints; keep
+/// the two in step.
+pub mod healpix;
 pub mod index;
 pub mod query;
 pub mod refinement;
 pub mod solver;
-pub mod spatial;
 pub mod types;
 pub mod verification;
 pub mod wcs;
@@ -48,10 +52,10 @@ pub mod wcs;
 pub use catalog::{load_catalog_parquet, save_catalog_parquet, CATALOG_EPOCH};
 pub use catalog_index::CatalogIndex;
 pub use errors::{Error, PlatersResult};
-pub use index::{CatalogQuad, IndexSet, IndexStats, LoadedIndex, QuadMatch};
+pub use index::{CatalogQuad, IndexSet, LoadedIndex};
 pub use query::{ImageQuad, ImageQuadGenerator, PositionHint, QueryConfig, ScaleRange};
 pub use refinement::{IterativeRefiner, RefinementConfig, RefinementResult, StarMatch};
-pub use solver::{PlateSolver, QueryStats, SolveResult};
+pub use solver::{PlateSolver, SolveResult};
 pub use types::{DetectedField, DetectedStar, PixelCoord, SkyCoord, Star};
 pub use verification::{VerificationConfig, VerificationResult, Verifier};
 pub use wcs::{Projector, WcsHypothesis};

@@ -130,7 +130,7 @@ fn test_refinement_improves_accuracy() {
 
     // Use default refinement config (suitable for production)
     let refined_result = solver
-        .solve_with_refinement(&field, None) // Use default config
+        .solve_with_refinement(&field, None, None) // Use default config
         .expect("Refined solve failed");
 
     println!("Refined solve completed:");
@@ -339,6 +339,7 @@ fn test_refinement_custom_config() {
         .solve_with_refinement(
             &DetectedField::new(detected_stars, config.image_width, config.image_height),
             Some(custom_config),
+            None,
         )
         .expect("Solve failed");
 
@@ -475,6 +476,7 @@ fn test_refinement_wide_fov() {
         .solve_with_refinement(
             &DetectedField::new(detected_stars, config.image_width, config.image_height),
             None, // Use default refinement config
+            None,
         )
         .expect("Wide FOV solve failed");
 
@@ -616,6 +618,7 @@ fn test_refinement_ultra_wide_fov() {
         .solve_with_refinement(
             &DetectedField::new(detected_stars, config.image_width, config.image_height),
             Some(refinement_config),
+            None,
         )
         .expect("Ultra-wide FOV solve failed");
 
